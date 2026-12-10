@@ -1,0 +1,383 @@
+// Java++ 1.0 Standard Library (jpp_std.jpp)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <time.h>
+#include <regex.h>
+#include <pthread.h>
+#include <sys/stat.h>
+
+// ==========================================
+// 1. Strings & Interpolation
+// ==========================================
+struct String {
+    data: char*,
+    len: int64_t,
+}
+
+impl String {
+    fn from(raw: char*) -> String {
+        let len: int64_t = raw ? (int64_t)strlen(raw) : 0;
+        let buf: char* = (char*)malloc((size_t)len + 1);
+        if (raw) memcpy(buf, raw, (size_t)len);
+        buf[len] = '\0';
+        String s = { buf, len };
+        return s;
+    }
+
+    fn concat(self, other: String) -> String {
+        let total = self.len + other.len;
+        let buf: char* = (char*)malloc((size_t)total + 1);
+        if (self.data) memcpy(buf, self.data, (size_t)self.len);
+        if (other.data) memcpy(buf + self.len, other.data, (size_t)other.len);
+        buf[total] = '\0';
+        String s = { buf, total };
+        return s;
+    }
+}
+
+fn jpp_fmt(fmt: char*, ...) -> String {
+    char buf[4096];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    return String_from(buf);
+}
+
+fn jpp_print_cstr(s: char*) { printf("%s\n", s ? s : "null"); }
+fn jpp_print_jstr(s: String) { printf("%s\n", s.data ? s.data : ""); }
+fn jpp_print_int(v: int64_t) { printf("%lld\n", (long long)v); }
+fn jpp_print_float(v: double) { printf("%g\n", v); }
+fn jpp_print_bool(v: bool) { printf("%s\n", v ? "true" : "false"); }
+
+#define println(x) _Generic((x), \
+    char*: jpp_print_cstr, \
+    const char*: jpp_print_cstr, \
+    String: jpp_print_jstr, \
+    double: jpp_print_float, \
+    float: jpp_print_float, \
+    bool: jpp_print_bool, \
+    default: jpp_print_int)(x)
+
+// ==========================================
+// 2. Collections: IntList, StringList & Map
+// ==========================================
+typedef int64_t (*JppMapFn)(int64_t);
+typedef bool (*JppFilterFn)(int64_t);
+
+struct IntList {
+    items: int64_t*,
+    len: int64_t,
+    cap: int64_t,
+}
+
+impl IntList {
+    fn new() -> IntList {
+        IntList l = { (int64_t*)calloc(16, sizeof(int64_t)), 0, 16 };
+        return l;
+    }
+
+    fn push(self, val: int64_t) {
+        if (self.len >= self.cap) {
+            self.cap = self.cap ? self.cap * 2 : 16;
+            self.items = (int64_t*)realloc(self.items, (size_t)self.cap * sizeof(int64_t));
+        }
+        self.items[self.len++] = val;
+    }
+
+    fn get(self, idx: int64_t) -> int64_t {
+        if (idx < 0 || idx >= self.len) {
+            fprintf(stderr, "panic: index %lld out of bounds (len %lld)\n", (long long)idx, (long long)self.len);
+            exit(1);
+        }
+        return self.items[idx];
+    }
+
+    fn map(self, f: JppMapFn) -> IntList {
+        let out = IntList_new();
+        for (int64_t i = 0; i < self.len; i++) IntList_push(&out, f(self.items[i]));
+        return out;
+    }
+
+    fn filter(self, f: JppFilterFn) -> IntList {
+        let out = IntList_new();
+        for (int64_t i = 0; i < self.len; i++) {
+            if (f(self.items[i])) IntList_push(&out, self.items[i]);
+        }
+        return out;
+    }
+}
+
+struct StringList {
+    items: String*,
+    len: int64_t,
+    cap: int64_t,
+}
+
+impl StringList {
+    fn new() -> StringList {
+        StringList l = { (String*)calloc(16, sizeof(String)), 0, 16 };
+        return l;
+    }
+
+    fn push(self, val: char*) {
+        if (self.len >= self.cap) {
+            self.cap = self.cap ? self.cap * 2 : 16;
+            self.items = (String*)realloc(self.items, (size_t)self.cap * sizeof(String));
+        }
+        self.items[self.len++] = String_from(val);
+    }
+
+    fn get(self, idx: int64_t) -> String {
+        if (idx < 0 || idx >= self.len) return String_from("");
+        return self.items[idx];
+    }
+}
+
+struct Map {
+    keys: char*[256],
+    vals: char*[256],
+    len: int64_t,
+}
+
+impl Map {
+    fn new() -> Map {
+        Map m;
+        memset(&m, 0, sizeof(Map));
+        return m;
+    }
+
+    fn set(self, k: char*, v: char*) {
+        for (int64_t i = 0; i < self.len; i++) {
+            if (strcmp(self.keys[i], k) == 0) {
+                free(self.vals[i]);
+                self.vals[i] = strdup(v);
+                return;
+            }
+        }
+        if (self.len < 256) {
+            self.keys[self.len] = strdup(k);
+            self.vals[self.len] = strdup(v);
+            self.len++;
+        }
+    }
+
+    fn get(self, k: char*) -> char* {
+        for (int64_t i = 0; i < self.len; i++) {
+            if (strcmp(self.keys[i], k) == 0) return self.vals[i];
+        }
+        return "";
+    }
+
+    fn has(self, k: char*) -> bool {
+        for (int64_t i = 0; i < self.len; i++) {
+            if (strcmp(self.keys[i], k) == 0) return true;
+        }
+        return false;
+    }
+}
+
+// ==========================================
+// 3. Result Error Handling (`ok`, `err`, `?`)
+// ==========================================
+struct Result {
+    is_ok: bool,
+    value: char*,
+    error: char*,
+}
+
+fn ok(val: char*) -> Result {
+    Result r = { true, val ? strdup(val) : strdup(""), "" };
+    return r;
+}
+
+fn err(msg: char*) -> Result {
+    Result r = { false, "", msg ? strdup(msg) : strdup("error") };
+    return r;
+}
+
+fn jpp_try(r: Result) -> char* {
+    if (!r.is_ok) {
+        fprintf(stderr, "error: %s\n", r.error);
+        exit(1);
+    }
+    return r.value;
+}
+
+// ==========================================
+// 4. File I/O, Shell, CLI Args & Time
+// ==========================================
+fn file_read(path: char*) -> Result {
+    FILE* f = fopen(path, "rb");
+    if (!f) return err("cannot open file");
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    fread(buf, 1, (size_t)sz, f);
+    buf[sz] = '\0';
+    fclose(f);
+    return ok(buf);
+}
+
+fn file_write(path: char*, content: char*) -> bool {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    fwrite(content, 1, strlen(content), f);
+    fclose(f);
+    return true;
+}
+
+fn sh(cmd: char*) -> String {
+    FILE* p = popen(cmd, "r");
+    if (!p) return String_from("");
+    char* out = (char*)calloc(65536, 1);
+    size_t total = 0;
+    size_t n = 0;
+    while ((n = fread(out + total, 1, 1024, p)) > 0 && total + n < 65535) {
+        total += n;
+    }
+    pclose(p);
+    String s = { out, (int64_t)total };
+    return s;
+}
+
+static int jpp_argc = 0;
+static char** jpp_argv = NULL;
+
+fn args_flag(name: char*) -> bool {
+    for (int i = 1; i < jpp_argc; i++) {
+        if (strcmp(jpp_argv[i], name) == 0) return true;
+    }
+    return false;
+}
+
+fn args_opt(name: char*, fallback: char*) -> char* {
+    for (int i = 1; i + 1 < jpp_argc; i++) {
+        if (strcmp(jpp_argv[i], name) == 0) return jpp_argv[i + 1];
+    }
+    return fallback;
+}
+
+fn time_now_ms() -> int64_t {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
+}
+
+fn time_sleep_ms(ms: int64_t) {
+    usleep((useconds_t)(ms * 1000));
+}
+
+// ==========================================
+// 5. Regex, JSON, HTTP, SQLite & Concurrency
+// ==========================================
+fn regex_match(pattern: char*, text: char*) -> bool {
+    regex_t re;
+    if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0) return false;
+    int rc = regexec(&re, text, 0, NULL, 0);
+    regfree(&re);
+    return rc == 0;
+}
+
+fn json_parse(raw: char*) -> Map {
+    Map m = Map_new();
+    if (!raw) return m;
+    char* p = raw;
+    while (*p) {
+        char* k1 = strchr(p, '"');
+        if (!k1) break;
+        char* k2 = strchr(k1 + 1, '"');
+        if (!k2) break;
+        char key[128] = {0};
+        size_t klen = (size_t)(k2 - (k1 + 1));
+        if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+        memcpy(key, k1 + 1, klen);
+        char* colon = strchr(k2 + 1, ':');
+        if (!colon) break;
+        p = colon + 1;
+        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+        char val[512] = {0};
+        if (*p == '"') {
+            char* v2 = strchr(p + 1, '"');
+            if (!v2) break;
+            size_t vlen = (size_t)(v2 - (p + 1));
+            if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
+            memcpy(val, p + 1, vlen);
+            p = v2 + 1;
+        } else {
+            size_t vi = 0;
+            while (*p && *p != ',' && *p != '}' && *p != '\n' && vi < sizeof(val) - 1) {
+                val[vi++] = *p++;
+            }
+        }
+        Map_set(&m, key, val);
+    }
+    return m;
+}
+
+fn json_stringify(m: Map) -> String {
+    char buf[8192]; strcpy(buf, "\x7b");
+    for (int64_t i = 0; i < m.len; i++) {
+        char pair[512];
+        snprintf(pair, sizeof(pair), "%s\"%s\":\"%s\"", i > 0 ? "," : "", m.keys[i], m.vals[i]);
+        strncat(buf, pair, sizeof(buf) - strlen(buf) - 2);
+    }
+    strcat(buf, "}");
+    return String_from(buf);
+}
+
+fn http_get(url: char*) -> String {
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "curl -fsSL \"%s\"", url);
+    return sh(cmd);
+}
+
+fn http_post(url: char*, body: char*) -> String {
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd), "curl -fsSL -X POST -H 'Content-Type: application/json' -d '%s' \"%s\"", body, url);
+    return sh(cmd);
+}
+
+struct Channel {
+    queue: int64_t[256],
+    head: int64_t,
+    tail: int64_t,
+    lock: pthread_mutex_t,
+}
+
+impl Channel {
+    fn new() -> Channel {
+        Channel ch;
+        memset(&ch, 0, sizeof(Channel));
+        pthread_mutex_init(&ch.lock, NULL);
+        return ch;
+    }
+
+    fn send(self, val: int64_t) {
+        pthread_mutex_lock(&self.lock);
+        self.queue[self.tail % 256] = val;
+        self.tail++;
+        pthread_mutex_unlock(&self.lock);
+    }
+
+    fn recv(self) -> int64_t {
+        while (true) {
+            pthread_mutex_lock(&self.lock);
+            if (self.head < self.tail) {
+                int64_t v = self.queue[self.head % 256];
+                self.head++;
+                pthread_mutex_unlock(&self.lock);
+                return v;
+            }
+            pthread_mutex_unlock(&self.lock);
+            usleep(100);
+        }
+    }
+}
