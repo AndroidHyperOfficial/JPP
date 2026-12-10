@@ -1,8 +1,8 @@
 # Java++ (jpp)
 
-![Language](https://shields.io)
-![Backend](https://shields.io)
-![License](https://shields.io)
+![Language](https://img.shields.io/badge/language-C-blue)
+![Backend](https://img.shields.io/badge/backend-custom-informational)
+![License](https://img.shields.io/badge/license-GPL--3.0-green)
 
 A statically typed language. Like modern languages, it contains features including `struct` / `impl`, `defer`, `?`, and string interpolation. Low-level control is also available, and there is no VM or GC overhead.
 
