@@ -1,4 +1,4 @@
-// Java++ 1.0 Standard Library (jpp_std.jpp)
+// Java++ 2.0 Standard Library (jpp_std.jpp)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +11,7 @@
 #include <regex.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 // ==========================================
 // 1. Strings & Interpolation
@@ -276,7 +277,7 @@ fn time_sleep_ms(ms: int64_t) {
 }
 
 // ==========================================
-// 5. Regex, JSON, HTTP, SQLite & Concurrency
+// 5. Regex, JSON, HTTP & Concurrency
 // ==========================================
 fn regex_match(pattern: char*, text: char*) -> bool {
     regex_t re;
@@ -313,7 +314,7 @@ fn json_parse(raw: char*) -> Map {
             p = v2 + 1;
         } else {
             size_t vi = 0;
-            while (*p && *p != ',' && *p != '}' && *p != '\n' && vi < sizeof(val) - 1) {
+            while (*p && *p != ',' && *p != 125 && *p != '\n' && vi < sizeof(val) - 1) {
                 val[vi++] = *p++;
             }
         }
@@ -329,7 +330,7 @@ fn json_stringify(m: Map) -> String {
         snprintf(pair, sizeof(pair), "%s\"%s\":\"%s\"", i > 0 ? "," : "", m.keys[i], m.vals[i]);
         strncat(buf, pair, sizeof(buf) - strlen(buf) - 2);
     }
-    strcat(buf, "}");
+    strcat(buf, "\x7d");
     return String_from(buf);
 }
 
@@ -379,5 +380,160 @@ impl Channel {
             pthread_mutex_unlock(&self.lock);
             usleep(100);
         }
+    }
+}
+
+// ==========================================
+// 6. Native Memory, Arena Bump Allocator & ByteBuf
+// ==========================================
+fn os_alloc_rw(size: int64_t) -> int64_t {
+    return (int64_t)mmap(0, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+fn os_make_exec(ptr: int64_t, size: int64_t) -> int64_t {
+    int64_t rc = (int64_t)mprotect((void*)ptr, (size_t)size, PROT_READ | PROT_EXEC);
+#if defined(__aarch64__) || defined(__arm__)
+    __builtin___clear_cache((char*)ptr, (char*)(ptr + size));
+#endif
+    return rc;
+}
+
+fn os_call_jit(fn_ptr: int64_t, regs_ptr: int64_t) -> int64_t {
+    typedef int64_t (*JitTraceFn)(int64_t*);
+    JitTraceFn f = (JitTraceFn)fn_ptr;
+    return f((int64_t*)regs_ptr);
+}
+
+fn mem_u8_at(ptr: int64_t, off: int64_t) -> int64_t {
+    return (int64_t)(((uint8_t*)ptr)[off]);
+}
+
+fn mem_set_u8(ptr: int64_t, off: int64_t, val: int64_t) {
+    ((uint8_t*)ptr)[off] = (uint8_t)(val & 0xFF);
+}
+
+fn mem_i64_at(ptr: int64_t, idx: int64_t) -> int64_t {
+    return ((int64_t*)ptr)[idx];
+}
+
+fn mem_set_i64(ptr: int64_t, idx: int64_t, val: int64_t) {
+    ((int64_t*)ptr)[idx] = val;
+}
+
+struct Arena {
+    base: int64_t,
+    cur: int64_t,
+    end: int64_t,
+}
+
+impl Arena {
+    fn new(size: int64_t) -> Arena {
+        int64_t mem = os_alloc_rw(size);
+        Arena a = { mem, mem, mem + size };
+        return a;
+    }
+
+    fn alloc(self, size: int64_t) -> int64_t {
+        int64_t aligned = (size + 7) & ~(int64_t)7;
+        if (self.cur + aligned > self.end) {
+            int64_t slab_sz = aligned > 1048576 ? aligned : 1048576;
+            int64_t mem = os_alloc_rw(slab_sz);
+            self.base = mem;
+            self.cur = mem;
+            self.end = mem + slab_sz;
+        }
+        int64_t p = self.cur;
+        self.cur = self.cur + aligned;
+        return p;
+    }
+
+    fn save(self) -> int64_t { return self.cur; }
+    fn restore(self, mark: int64_t) { self.cur = mark; }
+    fn reset(self) { self.cur = self.base; }
+}
+
+struct ByteBuf {
+    data: uint8_t*,
+    len: int64_t,
+    cap: int64_t,
+}
+
+impl ByteBuf {
+    fn new(cap: int64_t) -> ByteBuf {
+        ByteBuf b = { (uint8_t*)malloc((size_t)cap), 0, cap };
+        return b;
+    }
+
+    fn from_raw(ptr: int64_t, len: int64_t) -> ByteBuf {
+        ByteBuf b = { (uint8_t*)ptr, len, len };
+        return b;
+    }
+
+    fn ensure(self, extra: int64_t) {
+        if (self.len + extra > self.cap) {
+            if (self.len + extra > 8388608) { fprintf(stderr, "ByteBuf >8MB limit\n"); exit(1); } self.cap = (self.cap + extra) * 2;
+            self.data = (uint8_t*)realloc(self.data, (size_t)self.cap);
+        }
+    }
+
+    fn u8(self, v: int64_t) {
+        ByteBuf_ensure(self, 1);
+        self.data[self.len++] = (uint8_t)(v & 0xFF);
+    }
+
+    fn u16_le(self, v: int64_t) {
+        ByteBuf_u8(self, v & 0xFF);
+        ByteBuf_u8(self, (v >> 8) & 0xFF);
+    }
+
+    fn u32_le(self, v: int64_t) {
+        ByteBuf_u16_le(self, v & 0xFFFF);
+        ByteBuf_u16_le(self, (v >> 16) & 0xFFFF);
+    }
+
+    fn u64_le(self, v: int64_t) {
+        ByteBuf_u32_le(self, v & (int64_t)0xFFFFFFFF);
+        ByteBuf_u32_le(self, (v >> 32) & (int64_t)0xFFFFFFFF);
+    }
+
+    fn patch_u32_le(self, off: int64_t, v: int64_t) {
+        self.data[off + 0] = (uint8_t)(v & 0xFF);
+        self.data[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+        self.data[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+        self.data[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+    }
+
+    fn get_u8(self, off: int64_t) -> int64_t { return (int64_t)self.data[off]; }
+
+    fn get_u16_le(self, off: int64_t) -> int64_t {
+        return (int64_t)self.data[off] | ((int64_t)self.data[off + 1] << 8);
+    }
+
+    fn get_u32_le(self, off: int64_t) -> int64_t {
+        return (int64_t)self.data[off] | ((int64_t)self.data[off + 1] << 8) |
+               ((int64_t)self.data[off + 2] << 16) | ((int64_t)self.data[off + 3] << 24);
+    }
+
+    fn get_u16_be(self, off: int64_t) -> int64_t {
+        return ((int64_t)self.data[off] << 8) | (int64_t)self.data[off + 1];
+    }
+
+    fn get_i16_be(self, off: int64_t) -> int64_t {
+        int64_t v = ByteBuf_get_u16_be(self, off);
+        return v >= 32768 ? v - 65536 : v;
+    }
+
+    fn get_u32_be(self, off: int64_t) -> int64_t {
+        return ((int64_t)self.data[off] << 24) | ((int64_t)self.data[off + 1] << 16) |
+               ((int64_t)self.data[off + 2] << 8) | (int64_t)self.data[off + 3];
+    }
+
+    fn write_exec(self, path: char*) -> bool {
+        FILE* f = fopen(path, "wb");
+        if (!f) return false;
+        fwrite(self.data, 1, (size_t)self.len, f);
+        fclose(f);
+        chmod(path, 0755);
+        return true;
     }
 }

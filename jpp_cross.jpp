@@ -1,0 +1,153 @@
+// Cross-Platform Emitters: Full Windows PE32+ (.exe) & Android .apk
+
+fn pe_pad_str(b: ByteBuf*, s: char*, total: int64_t) {
+    int64_t l = (int64_t)strlen(s);
+    for (int64_t i = 0; i < total; i++) ByteBuf_u8(b, (i < l) ? (int64_t)s[i] : 0);
+}
+
+fn emit_pe64_from_code(code: ByteBuf*, iat_off: int64_t*, iat_slot: int64_t*, iat_cnt: int64_t, out_path: char*) -> bool {
+    int64_t text_raw_sz = ((code->len + 511) / 512) * 512;
+    if (text_raw_sz < 512) text_raw_sz = 512;
+    int64_t idata_rva = 0x1000 + (((text_raw_sz + 4095) / 4096) * 4096);
+    int64_t iat_rva = idata_rva + 88;
+    for (int64_t k = 0; k < iat_cnt; k++) {
+        int64_t poff = iat_off[k];
+        ByteBuf_patch_u32_le(code, poff, (iat_rva + iat_slot[k] * 8) - (0x1000 + poff + 4));
+    }
+
+    ByteBuf pe = ByteBuf_new(1024 + text_raw_sz + 512);
+    ByteBuf_u8(&pe,'M'); ByteBuf_u8(&pe,'Z'); for (int64_t i=2;i<60;i++) ByteBuf_u8(&pe,0); ByteBuf_u32_le(&pe,64);
+    ByteBuf_u32_le(&pe,0x00004550); ByteBuf_u16_le(&pe,0x8664); ByteBuf_u16_le(&pe,2);
+    ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); ByteBuf_u16_le(&pe,240); ByteBuf_u16_le(&pe,0x0022);
+    ByteBuf_u16_le(&pe,0x020B); ByteBuf_u8(&pe,1); ByteBuf_u8(&pe,0);
+    ByteBuf_u32_le(&pe,text_raw_sz); ByteBuf_u32_le(&pe,512); ByteBuf_u32_le(&pe,0);
+    ByteBuf_u32_le(&pe,0x1000); ByteBuf_u32_le(&pe,0x1000); ByteBuf_u32_le(&pe,0x40000000); ByteBuf_u32_le(&pe,1);
+    ByteBuf_u32_le(&pe,0x1000); ByteBuf_u32_le(&pe,0x200);
+    ByteBuf_u16_le(&pe,6); ByteBuf_u16_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u16_le(&pe,6); ByteBuf_u16_le(&pe,0); ByteBuf_u32_le(&pe,0);
+    ByteBuf_u32_le(&pe,idata_rva+0x1000); ByteBuf_u32_le(&pe,0x200); ByteBuf_u32_le(&pe,0); ByteBuf_u16_le(&pe,3); ByteBuf_u16_le(&pe,0x8160);
+    ByteBuf_u64_le(&pe,0x100000); ByteBuf_u64_le(&pe,0x1000); ByteBuf_u64_le(&pe,0x100000); ByteBuf_u64_le(&pe,0x1000);
+    ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,16); ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0);
+    ByteBuf_u32_le(&pe,idata_rva); ByteBuf_u32_le(&pe,40);
+    for (int64_t i=2;i<16;i++) { ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); }
+
+    pe_pad_str(&pe, ".text", 8);
+    ByteBuf_u32_le(&pe,code->len); ByteBuf_u32_le(&pe,0x1000); ByteBuf_u32_le(&pe,text_raw_sz); ByteBuf_u32_le(&pe,0x200);
+    ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u32_le(&pe,0x60000020);
+    pe_pad_str(&pe, ".idata", 8);
+    ByteBuf_u32_le(&pe,226); ByteBuf_u32_le(&pe,idata_rva); ByteBuf_u32_le(&pe,512); ByteBuf_u32_le(&pe,0x200+text_raw_sz);
+    ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u16_le(&pe,0); ByteBuf_u32_le(&pe,(int64_t)0xC0000040);
+
+    while (pe.len < 0x200) ByteBuf_u8(&pe, 0);
+    for (int64_t i=0;i<code->len;i++) ByteBuf_u8(&pe, code->data[i]);
+    while (pe.len < 0x200 + text_raw_sz) ByteBuf_u8(&pe, 0);
+
+    ByteBuf_u32_le(&pe,idata_rva+40); ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,0); ByteBuf_u32_le(&pe,idata_rva+136); ByteBuf_u32_le(&pe,idata_rva+88);
+    for (int64_t i=0;i<5;i++) ByteBuf_u32_le(&pe,0);
+    for (int64_t r=0;r<2;r++) {
+        ByteBuf_u64_le(&pe,idata_rva+150); ByteBuf_u64_le(&pe,idata_rva+164); ByteBuf_u64_le(&pe,idata_rva+180);
+        ByteBuf_u64_le(&pe,idata_rva+192); ByteBuf_u64_le(&pe,idata_rva+208); ByteBuf_u64_le(&pe,0);
+    }
+    pe_pad_str(&pe,"kernel32.dll",14);
+    ByteBuf_u16_le(&pe,0); pe_pad_str(&pe,"ExitProcess",12);
+    ByteBuf_u16_le(&pe,0); pe_pad_str(&pe,"GetStdHandle",14);
+    ByteBuf_u16_le(&pe,0); pe_pad_str(&pe,"WriteFile",10);
+    ByteBuf_u16_le(&pe,0); pe_pad_str(&pe,"VirtualAlloc",14);
+    ByteBuf_u16_le(&pe,0); pe_pad_str(&pe,"GetTickCount64",16);
+    while (pe.len < 0x200 + text_raw_sz + 512) ByteBuf_u8(&pe, 0);
+
+    bool ok_w = ByteBuf_write_exec(&pe, out_path); free(pe.data); return ok_w;
+}
+
+fn win64_compile_file(src_path: char*, out_exe: char*) -> bool {
+    ByteBuf code; int64_t iat_off[128]; int64_t iat_slot[128]; int64_t iat_cnt = 0;
+    if (!native_compile_ex(src_path, out_exe, "x64", true, &code, iat_off, iat_slot, &iat_cnt)) return false;
+    bool res = emit_pe64_from_code(&code, iat_off, iat_slot, iat_cnt, out_exe);
+    free(code.data); return res;
+}
+
+fn zip_crc32(data: uint8_t*, len: int64_t) -> int64_t {
+    uint32_t crc = (uint32_t)0xFFFFFFFF;
+    for (int64_t i=0;i<len;i++) { crc^=(uint32_t)data[i]; for (int64_t b=0;b<8;b++) crc=(crc&1)?((crc>>1)^(uint32_t)0xEDB88320):(crc>>1); }
+    return (int64_t)(~crc);
+}
+fn axml_str(b: ByteBuf*, s: char*) { int64_t l=(int64_t)strlen(s); ByteBuf_u16_le(b,l); for (int64_t i=0;i<l;i++) ByteBuf_u16_le(b,(int64_t)s[i]); ByteBuf_u16_le(b,0); }
+fn axml_hdr(b: ByteBuf*, typ: int64_t, hsz: int64_t, sz: int64_t) { ByteBuf_u16_le(b,typ); ByteBuf_u16_le(b,hsz); ByteBuf_u32_le(b,sz); }
+
+fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
+    ByteBuf pool=ByteBuf_new(1024); ByteBuf sdata=ByteBuf_new(1024); int64_t offs[10];
+    char* strs[10]; strs[0]="hasCode"; strs[1]="name"; strs[2]="value"; strs[3]="http://schemas.android.com/apk/res/android";
+    strs[4]="android"; strs[5]="manifest"; strs[6]="package"; strs[7]=pkg; strs[8]="application"; strs[9]="activity";
+    for (int64_t i=0;i<10;i++) { offs[i]=sdata.len; axml_str(&sdata,strs[i]); }
+    while ((sdata.len & 3) != 0) ByteBuf_u8(&sdata, 0);
+    axml_hdr(&pool,0x0001,28,68+sdata.len); ByteBuf_u32_le(&pool,10); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,68); ByteBuf_u32_le(&pool,0);
+    for (int64_t i=0;i<10;i++) ByteBuf_u32_le(&pool,offs[i]);
+    for (int64_t i=0;i<sdata.len;i++) ByteBuf_u8(&pool,sdata.data[i]);
+
+    ByteBuf rmap=ByteBuf_new(64); axml_hdr(&rmap,0x0180,8,20);
+    ByteBuf_u32_le(&rmap,0x0101000C); ByteBuf_u32_le(&rmap,0x01010003); ByteBuf_u32_le(&rmap,0x01010024);
+
+    ByteBuf nd=ByteBuf_new(512);
+    axml_hdr(&nd,0x0100,16,24); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3);
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,2); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,6); ByteBuf_u32_le(&nd,7); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,7);
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,8);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,0); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,0x12000008); ByteBuf_u32_le(&nd,0);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,8);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5);
+    axml_hdr(&nd,0x0101,16,24); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3);
+
+    int64_t tot=8+pool.len+rmap.len+nd.len; ByteBuf axml=ByteBuf_new(tot); axml_hdr(&axml,0x0003,8,tot);
+    for (int64_t i=0;i<pool.len;i++) ByteBuf_u8(&axml,pool.data[i]);
+    for (int64_t i=0;i<rmap.len;i++) ByteBuf_u8(&axml,rmap.data[i]);
+    for (int64_t i=0;i<nd.len;i++)   ByteBuf_u8(&axml,nd.data[i]);
+    free(sdata.data); free(pool.data); free(rmap.data); free(nd.data); return axml;
+}
+
+fn emit_android_apk(src_path: char*, out_apk: char*) -> bool {
+    char* tmp_so = "/tmp/.jpp_libmain.so"; const char* pfx = getenv("PREFIX"); char pbuf[256];
+    if (pfx) { snprintf(pbuf,256,"%s/tmp/.jpp_libmain.so",pfx); tmp_so=pbuf; }
+    if (!native_compile_file(src_path, tmp_so, "arm64")) return false;
+    FILE* sf = fopen(tmp_so, "rb"); if (!sf) return false;
+    fseek(sf,0,SEEK_END); long ssz=ftell(sf); fseek(sf,0,SEEK_SET);
+    uint8_t* sbytes=(uint8_t*)malloc((size_t)ssz); fread(sbytes,1,(size_t)ssz,sf); fclose(sf); remove(tmp_so);
+
+    ByteBuf axml = build_min_axml_manifest("com.javapp.nativeapp");
+    ByteBuf apk = ByteBuf_new((int64_t)ssz + axml.len + 1024);
+    char* names[2]; names[0]="AndroidManifest.xml"; names[1]="lib/arm64-v8a/libjppmain.so";
+    uint8_t* ptrs[2]; ptrs[0]=axml.data; ptrs[1]=sbytes;
+    int64_t lens[2]; lens[0]=axml.len; lens[1]=(int64_t)ssz; int64_t crcs[2]; int64_t lfh_offs[2];
+
+    for (int64_t i=0; i<2; i++) {
+        crcs[i]=zip_crc32(ptrs[i],lens[i]); lfh_offs[i]=apk.len; int64_t nlen=(int64_t)strlen(names[i]);
+        int64_t pad4=(4-((apk.len+30+nlen)%4))%4;
+        ByteBuf_u32_le(&apk,0x04034B50); ByteBuf_u16_le(&apk,20); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0);
+        ByteBuf_u32_le(&apk,crcs[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u16_le(&apk,nlen); ByteBuf_u16_le(&apk,pad4);
+        for (int64_t k=0;k<nlen;k++) ByteBuf_u8(&apk,names[i][k]); for (int64_t k=0;k<pad4;k++) ByteBuf_u8(&apk,0);
+        for (int64_t k=0;k<lens[i];k++) ByteBuf_u8(&apk,ptrs[i][k]);
+    }
+    int64_t cd_off=apk.len;
+    for (int64_t i=0; i<2; i++) {
+        int64_t nlen=(int64_t)strlen(names[i]);
+        ByteBuf_u32_le(&apk,0x02014B50); ByteBuf_u16_le(&apk,20); ByteBuf_u16_le(&apk,20); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0);
+        ByteBuf_u32_le(&apk,crcs[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u32_le(&apk,lens[i]); ByteBuf_u16_le(&apk,nlen); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0);
+        ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u32_le(&apk,0); ByteBuf_u32_le(&apk,lfh_offs[i]);
+        for (int64_t k=0;k<nlen;k++) ByteBuf_u8(&apk,names[i][k]);
+    }
+    int64_t cd_sz=apk.len-cd_off;
+    ByteBuf_u32_le(&apk,0x06054B50); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,0); ByteBuf_u16_le(&apk,2); ByteBuf_u16_le(&apk,2);
+    ByteBuf_u32_le(&apk,cd_sz); ByteBuf_u32_le(&apk,cd_off); ByteBuf_u16_le(&apk,0);
+    bool ok_w=ByteBuf_write_exec(&apk,out_apk); free(sbytes); free(axml.data); free(apk.data);
+    if (!ok_w) return false;
+
+    // Auto-sign APK v1/v2 if apksigner + keytool exist in Termux
+    if (system("command -v apksigner >/dev/null 2>&1") == 0) {
+        char scmd[1024];
+        snprintf(scmd, 1024, "KS=\"$HOME/.jpp_debug.jks\"; if [ ! -f \"$KS\" ] && command -v keytool >/dev/null 2>&1; then keytool -genkey -v -keystore \"$KS\" -storepass android -alias jpp -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname \"CN=JavaPP,O=AndroidHyper,C=IQ\" >/dev/null 2>&1; fi; if [ -f \"$KS\" ]; then apksigner sign --ks \"$KS\" --ks-pass pass:android --key-pass pass:android \"%s\" && echo \"[apk] signed v1/v2 with $KS\"; fi", out_apk);
+        system(scmd);
+    } else {
+        printf("[apk] zipaligned unsigned .apk ready. To sign on Termux: pkg install -y apksigner openjdk-17\n");
+    }
+    return true;
+}

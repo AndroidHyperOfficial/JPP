@@ -1,0 +1,652 @@
+// Java++ 100% Zero-C Self-Hosting Compiler (jpp_pure.jpp)
+
+fn s_len(s: int) -> int {
+    let mut i = 0;
+    while mem_get8(s, i) != 0 { i = i + 1; }
+    return i;
+}
+fn s_eq(a: int, b: int) -> int {
+    let mut i = 0;
+    while 1 {
+        let ca = mem_get8(a, i);
+        let cb = mem_get8(b, i);
+        if ca != cb { return 0; }
+        if ca == 0 { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn s_copy_arena(src: int, n: int) -> int {
+    let dst = arena_alloc(n + 1);
+    for i in 0..n { mem_put8(dst, i, mem_get8(src, i)); }
+    mem_put8(dst, n, 0);
+    return dst;
+}
+fn is_ws(c: int) -> int { return c == 32 || c == 9 || c == 13; }
+fn is_dig(c: int) -> int { return c >= 48 && c <= 57; }
+fn is_hex(c: int) -> int { return is_dig(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70); }
+fn hex_val(c: int) -> int {
+    if is_dig(c) { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    return c - 55;
+}
+fn is_alpha(c: int) -> int { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95; }
+fn is_alnum(c: int) -> int { return is_alpha(c) || is_dig(c); }
+
+fn c_u8(ctx: int, v: int) {
+    let buf = ctx[4]; let l = ctx[5];
+    mem_put8(buf, l, v & 255); ctx[5] = l + 1;
+}
+fn c_u32(ctx: int, v: int) {
+    c_u8(ctx, v); c_u8(ctx, v >> 8); c_u8(ctx, v >> 16); c_u8(ctx, v >> 24);
+}
+fn c_u64(ctx: int, v: int) { c_u32(ctx, v); c_u32(ctx, v >> 32); }
+fn c_get32(ctx: int, off: int) -> int {
+    let b = ctx[4];
+    return mem_get8(b, off) | (mem_get8(b, off+1)<<8) | (mem_get8(b, off+2)<<16) | (mem_get8(b, off+3)<<24);
+}
+fn c_patch32(ctx: int, off: int, v: int) {
+    let b = ctx[4];
+    mem_put8(b, off, v & 255); mem_put8(b, off+1, (v>>8)&255);
+    mem_put8(b, off+2, (v>>16)&255); mem_put8(b, off+3, (v>>24)&255);
+}
+fn b_u8(buf: int, lp: int, v: int) { let l = lp[0]; mem_put8(buf, l, v & 255); lp[0] = l + 1; }
+fn b_u16(buf: int, lp: int, v: int) { b_u8(buf, lp, v); b_u8(buf, lp, v >> 8); }
+fn b_u32(buf: int, lp: int, v: int) { b_u16(buf, lp, v); b_u16(buf, lp, v >> 16); }
+fn b_u64(buf: int, lp: int, v: int) { b_u32(buf, lp, v); b_u32(buf, lp, v >> 32); }
+
+// --- x86_64 & ARM64 Encoders ---
+fn x_rex(ctx: int, w: int, r: int, x: int, b: int) { c_u8(ctx, 0x40 | ((w&1)<<3) | ((r&1)<<2) | ((x&1)<<1) | (b&1)); }
+fn x_mrm(ctx: int, m: int, r: int, rm: int) { c_u8(ctx, ((m&3)<<6) | ((r&7)<<3) | (rm&7)); }
+fn x_push(ctx: int, r: int) { if r >= 8 { x_rex(ctx,0,0,0,1); } c_u8(ctx, 0x50+(r&7)); }
+fn x_pop(ctx: int, r: int)  { if r >= 8 { x_rex(ctx,0,0,0,1); } c_u8(ctx, 0x58+(r&7)); }
+fn x_mov_rr(ctx: int, d: int, s: int) { x_rex(ctx,1,s>>3,0,d>>3); c_u8(ctx,0x89); x_mrm(ctx,3,s,d); }
+fn x_mov_i32(ctx: int, d: int, im: int) { x_rex(ctx,1,0,0,d>>3); c_u8(ctx,0xC7); x_mrm(ctx,3,0,d); c_u32(ctx,im); }
+fn x_mov_i64(ctx: int, d: int, im: int) {
+    if im >= -2147483648 && im <= 2147483647 { x_mov_i32(ctx,d,im); }
+    else { x_rex(ctx,1,0,0,d>>3); c_u8(ctx,0xB8+(d&7)); c_u64(ctx,im); }
+}
+fn x_mov_rm(ctx: int, d: int, bs: int, dp: int) { x_rex(ctx,1,d>>3,0,bs>>3); c_u8(ctx,0x8B); x_mrm(ctx,2,d,bs); if (bs&7)==4 { c_u8(ctx,0x24); } c_u32(ctx,dp); }
+fn x_mov_mr(ctx: int, bs: int, dp: int, s: int) { x_rex(ctx,1,s>>3,0,bs>>3); c_u8(ctx,0x89); x_mrm(ctx,2,s,bs); if (bs&7)==4 { c_u8(ctx,0x24); } c_u32(ctx,dp); }
+fn x_op_rr(ctx: int, opc: int, d: int, s: int) { x_rex(ctx,1,s>>3,0,d>>3); c_u8(ctx,opc); x_mrm(ctx,3,s,d); }
+fn x_imul(ctx: int, d: int, s: int) { x_rex(ctx,1,d>>3,0,s>>3); c_u8(ctx,0x0F); c_u8(ctx,0xAF); x_mrm(ctx,3,d,s); }
+fn x_idiv(ctx: int, s: int) { c_u8(ctx,0x48); c_u8(ctx,0x99); x_rex(ctx,1,0,0,s>>3); c_u8(ctx,0xF7); x_mrm(ctx,3,7,s); }
+fn x_sh_cl(ctx: int, regop: int, d: int) { x_rex(ctx,1,0,0,d>>3); c_u8(ctx,0xD3); x_mrm(ctx,3,regop,d); }
+fn x_shl_i(ctx: int, d: int, im: int) { x_rex(ctx,1,0,0,d>>3); c_u8(ctx,0xC1); x_mrm(ctx,3,4,d); c_u8(ctx,im); }
+fn x_alu_i32(ctx: int, regop: int, d: int, im: int) { x_rex(ctx,1,0,0,d>>3); c_u8(ctx,0x81); x_mrm(ctx,3,regop,d); c_u32(ctx,im); }
+fn x_setcc(ctx: int, cc: int) { c_u8(ctx,0x0F); c_u8(ctx,cc); c_u8(ctx,0xC0); x_rex(ctx,1,0,0,0); c_u8(ctx,0x0F); c_u8(ctx,0xB6); c_u8(ctx,0xC0); }
+fn x_lea_rip(ctx: int, d: int) -> int { x_rex(ctx,1,d>>3,0,0); c_u8(ctx,0x8D); x_mrm(ctx,0,d,5); let p=ctx[5]; c_u32(ctx,0); return p; }
+fn x_lea_dp(ctx: int, d: int, bs: int, dp: int) { x_rex(ctx,1,d>>3,0,bs>>3); c_u8(ctx,0x8D); x_mrm(ctx,2,d,bs); if (bs&7)==4 { c_u8(ctx,0x24); } c_u32(ctx,dp); }
+fn x_jcc(ctx: int, cc: int) -> int { c_u8(ctx,0x0F); c_u8(ctx,cc); let p=ctx[5]; c_u32(ctx,0); return p; }
+fn x_jmp(ctx: int) -> int { c_u8(ctx,0xE9); let p=ctx[5]; c_u32(ctx,0); return p; }
+fn x_call(ctx: int) -> int { c_u8(ctx,0xE8); let p=ctx[5]; c_u32(ctx,0); return p; }
+
+fn a_movz(ctx: int, rd: int, im: int, hw: int) { c_u32(ctx, 0xD2800000 | ((hw&3)<<21) | ((im&0xFFFF)<<5) | (rd&31)); }
+fn a_movk(ctx: int, rd: int, im: int, hw: int) { c_u32(ctx, 0xF2800000 | ((hw&3)<<21) | ((im&0xFFFF)<<5) | (rd&31)); }
+fn a_movn(ctx: int, rd: int, im: int, hw: int) { c_u32(ctx, 0x92800000 | ((hw&3)<<21) | ((im&0xFFFF)<<5) | (rd&31)); }
+fn a_imm64(ctx: int, rd: int, im: int) {
+    if im < 0 && im >= -65536 { a_movn(ctx, rd, (-1 ^ im) & 0xFFFF, 0); return; }
+    a_movz(ctx, rd, im & 0xFFFF, 0);
+    if (im >> 16) != 0 { a_movk(ctx, rd, (im >> 16) & 0xFFFF, 1); }
+    if (im >> 32) != 0 { a_movk(ctx, rd, (im >> 32) & 0xFFFF, 2); }
+    if (im >> 48) != 0 { a_movk(ctx, rd, (im >> 48) & 0xFFFF, 3); }
+}
+fn a_rrr(ctx: int, base: int, rd: int, rn: int, rm: int) { c_u32(ctx, base | ((rm&31)<<16) | ((rn&31)<<5) | (rd&31)); }
+fn a_imm12(ctx: int, base: int, rd: int, rn: int, im: int) { c_u32(ctx, base | ((im&0xFFF)<<10) | ((rn&31)<<5) | (rd&31)); }
+fn a_mov(ctx: int, rd: int, rm: int) { a_rrr(ctx, 0xAA000000, rd, 31, rm); }
+fn a_adr(ctx: int, rd: int, off: int) { c_u32(ctx, 0x10000000 | ((off&3)<<29) | (((off>>2)&0x7FFFF)<<5) | (rd&31)); }
+fn a_msub(ctx: int, rd: int, rn: int, rm: int, ra: int) { c_u32(ctx, 0x9B008000 | ((rm&31)<<16) | ((ra&31)<<10) | ((rn&31)<<5) | (rd&31)); }
+fn a_cmp(ctx: int, rn: int, rm: int) { a_rrr(ctx, 0xEB000000, 31, rn, rm); }
+fn a_cmp_i(ctx: int, rn: int, im: int) { a_imm12(ctx, 0xF1000000, 31, rn, im); }
+fn a_cset(ctx: int, rd: int, cond: int) { c_u32(ctx, 0x9A9F07E0 | (((cond^1)&15)<<12) | (rd&31)); }
+fn a_ldr(ctx: int, rt: int, rn: int, off: int) { c_u32(ctx, 0xF9400000 | (((off/8)&0xFFF)<<10) | ((rn&31)<<5) | (rt&31)); }
+fn a_str(ctx: int, rt: int, rn: int, off: int) { c_u32(ctx, 0xF9000000 | (((off/8)&0xFFF)<<10) | ((rn&31)<<5) | (rt&31)); }
+fn a_ldrb(ctx: int, rt: int, rn: int) { c_u32(ctx, 0x39400000 | ((rn&31)<<5) | (rt&31)); }
+fn a_strb(ctx: int, rt: int, rn: int) { c_u32(ctx, 0x39000000 | ((rn&31)<<5) | (rt&31)); }
+fn a_b(ctx: int, off: int) { c_u32(ctx, 0x14000000 | ((off/4)&0x3FFFFFF)); }
+fn a_bl(ctx: int, off: int) { c_u32(ctx, 0x94000000 | ((off/4)&0x3FFFFFF)); }
+fn a_bcc(ctx: int, cond: int, off: int) { c_u32(ctx, 0x54000000 | (((off/4)&0x7FFFF)<<5) | (cond&15)); }
+
+fn pure_write_elf64(ctx: int, out_path: int) -> int {
+    let clen = ctx[5]; let e_mach = 0x3E;
+    if ctx[3] != 0 { e_mach = 0xB7; }
+    let entry_off = 232; let raw_end = entry_off + clen; let pad = (8 - (raw_end % 8)) % 8;
+    let hash_off = raw_end + pad; let str_off = hash_off + 16; let sym_off = str_off + 8;
+    let dyn_off = sym_off + 24; let shstr_off = dyn_off + 96; let shdr_off = shstr_off + 16;
+    let total_sz = shdr_off + 256;
+
+    let elf = arena_alloc(total_sz + 32);
+    let lp = arena_alloc(8); lp[0] = 0;
+    b_u32(elf, lp, 0x464C457F); b_u8(elf, lp, 2); b_u8(elf, lp, 1); b_u8(elf, lp, 1); b_u8(elf, lp, 0);
+    b_u64(elf, lp, 0); b_u16(elf, lp, 3); b_u16(elf, lp, e_mach); b_u32(elf, lp, 1);
+    b_u64(elf, lp, entry_off); b_u64(elf, lp, 64); b_u64(elf, lp, shdr_off); b_u32(elf, lp, 0);
+    b_u16(elf, lp, 64); b_u16(elf, lp, 56); b_u16(elf, lp, 3); b_u16(elf, lp, 64); b_u16(elf, lp, 4); b_u16(elf, lp, 1);
+    b_u32(elf, lp, 6); b_u32(elf, lp, 4); b_u64(elf, lp, 64); b_u64(elf, lp, 64); b_u64(elf, lp, 64); b_u64(elf, lp, 168); b_u64(elf, lp, 168); b_u64(elf, lp, 8);
+    b_u32(elf, lp, 1); b_u32(elf, lp, 5); b_u64(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, total_sz); b_u64(elf, lp, total_sz); b_u64(elf, lp, 0x4000);
+    b_u32(elf, lp, 2); b_u32(elf, lp, 4); b_u64(elf, lp, dyn_off); b_u64(elf, lp, dyn_off); b_u64(elf, lp, dyn_off); b_u64(elf, lp, 96); b_u64(elf, lp, 96); b_u64(elf, lp, 8);
+    let cbuf = ctx[4];
+    for i in 0..clen { b_u8(elf, lp, mem_get8(cbuf, i)); }
+    for i in 0..pad { b_u8(elf, lp, 0); }
+    b_u32(elf, lp, 1); b_u32(elf, lp, 1); b_u32(elf, lp, 0); b_u32(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, 0);
+    b_u64(elf, lp, 4); b_u64(elf, lp, hash_off); b_u64(elf, lp, 5); b_u64(elf, lp, str_off); b_u64(elf, lp, 6); b_u64(elf, lp, sym_off);
+    b_u64(elf, lp, 10); b_u64(elf, lp, 8); b_u64(elf, lp, 11); b_u64(elf, lp, 24); b_u64(elf, lp, 0); b_u64(elf, lp, 0);
+    b_u8(elf, lp, 0); b_u8(elf, lp, 46); b_u8(elf, lp, 115); b_u8(elf, lp, 104); b_u8(elf, lp, 115); b_u8(elf, lp, 116); b_u8(elf, lp, 114); b_u8(elf, lp, 116); b_u8(elf, lp, 97); b_u8(elf, lp, 98);
+    for i in 0..6 { b_u8(elf, lp, 0); }
+    for i in 0..8 { b_u64(elf, lp, 0); }
+    b_u32(elf, lp, 1); b_u32(elf, lp, 3); b_u64(elf, lp, 0); b_u64(elf, lp, 0); b_u64(elf, lp, shstr_off); b_u64(elf, lp, 16); b_u32(elf, lp, 0); b_u32(elf, lp, 0); b_u64(elf, lp, 1); b_u64(elf, lp, 0);
+    b_u32(elf, lp, 0); b_u32(elf, lp, 3); b_u64(elf, lp, 2); b_u64(elf, lp, str_off); b_u64(elf, lp, str_off); b_u64(elf, lp, 8); b_u32(elf, lp, 0); b_u32(elf, lp, 0); b_u64(elf, lp, 1); b_u64(elf, lp, 0);
+    b_u32(elf, lp, 0); b_u32(elf, lp, 6); b_u64(elf, lp, 2); b_u64(elf, lp, dyn_off); b_u64(elf, lp, dyn_off); b_u64(elf, lp, 96); b_u32(elf, lp, 2); b_u32(elf, lp, 0); b_u64(elf, lp, 8); b_u64(elf, lp, 16);
+
+    let fd = sys_open(out_path, 577, 493);
+    if fd < 0 { return 0; }
+    sys_write(fd, elf, lp[0]);
+    sys_close(fd);
+    sys_chmod(out_path, 493);
+    return 1;
+}
+
+fn t_kind(ctx: int, i: int) -> int { let t = ctx[0]; return t[i * 4]; }
+fn t_str(ctx: int, i: int) -> int  { let t = ctx[0]; return t[i * 4 + 1]; }
+fn t_ival(ctx: int, i: int) -> int { let t = ctx[0]; return t[i * 4 + 2]; }
+fn t_line(ctx: int, i: int) -> int { let t = ctx[0]; return t[i * 4 + 3]; }
+
+fn pure_add_tok(ctx: int, kind: int, sp: int, iv: int, ln: int) {
+    let n = ctx[1]; let t = ctx[0];
+    t[n * 4] = kind; t[n * 4 + 1] = sp; t[n * 4 + 2] = iv; t[n * 4 + 3] = ln;
+    ctx[1] = n + 1;
+}
+
+fn pure_tokenize(ctx: int, src: int) {
+    let mut p = 0; let mut ln = 1;
+    let s_true = "true"; let s_false = "false";
+    while mem_get8(src, p) != 0 && ctx[1] < 65500 {
+        let c = mem_get8(src, p);
+        if is_ws(c) { p = p + 1; }
+        else if c == 10 { ln = ln + 1; p = p + 1; }
+        else if c == 47 && mem_get8(src, p + 1) == 47 { while mem_get8(src, p) != 0 && mem_get8(src, p) != 10 { p = p + 1; } }
+        else if c == 35 { while mem_get8(src, p) != 0 && mem_get8(src, p) != 10 { p = p + 1; } }
+        else if c == 39 {
+            p = p + 1; let mut cv = mem_get8(src, p); p = p + 1;
+            if cv == 92 {
+                let e = mem_get8(src, p); p = p + 1;
+                if e == 110 { cv = 10; } else if e == 116 { cv = 9; } else if e == 114 { cv = 13; } else if e == 48 { cv = 0; } else { cv = e; }
+            }
+            if mem_get8(src, p) == 39 { p = p + 1; }
+            pure_add_tok(ctx, 2, "", cv, ln);
+        } else if c == 34 {
+            p = p + 1; let buf = arena_alloc(256); let mut k = 0;
+            while mem_get8(src, p) != 0 && mem_get8(src, p) != 34 && k < 250 {
+                let ch = mem_get8(src, p);
+                if ch == 92 && mem_get8(src, p + 1) == 110 { mem_put8(buf, k, 10); k = k + 1; p = p + 2; }
+                else if ch == 92 && mem_get8(src, p + 1) == 48 { mem_put8(buf, k, 0); k = k + 1; p = p + 2; }
+                else if ch == 92 && mem_get8(src, p + 1) != 0 { mem_put8(buf, k, mem_get8(src, p + 1)); k = k + 1; p = p + 2; }
+                else { mem_put8(buf, k, ch); k = k + 1; p = p + 1; }
+            }
+            mem_put8(buf, k, 0);
+            if mem_get8(src, p) == 34 { p = p + 1; }
+            pure_add_tok(ctx, 3, buf, 0, ln);
+        } else if is_dig(c) {
+            let mut v = 0;
+            if c == 48 && (mem_get8(src, p + 1) == 120 || mem_get8(src, p + 1) == 88) {
+                p = p + 2;
+                while is_hex(mem_get8(src, p)) { v = v * 16 + hex_val(mem_get8(src, p)); p = p + 1; }
+            } else {
+                while is_dig(mem_get8(src, p)) { v = v * 10 + (mem_get8(src, p) - 48); p = p + 1; }
+            }
+            pure_add_tok(ctx, 2, "", v, ln);
+        } else if is_alpha(c) {
+            let st = p; while is_alnum(mem_get8(src, p)) { p = p + 1; }
+            let sp = s_copy_arena(src + st, p - st);
+            if s_eq(sp, s_true) { pure_add_tok(ctx, 2, sp, 1, ln); }
+            else if s_eq(sp, s_false) { pure_add_tok(ctx, 2, sp, 0, ln); }
+            else { pure_add_tok(ctx, 1, sp, 0, ln); }
+        } else {
+            let sp = arena_alloc(4); mem_put8(sp, 0, c); mem_put8(sp, 1, 0); p = p + 1;
+            let nx = mem_get8(src, p);
+            if (c==61&&nx==61)||(c==33&&nx==61)||(c==60&&nx==61)||(c==62&&nx==61)||(c==60&&nx==60)||(c==62&&nx==62)||(c==38&&nx==38)||(c==124&&nx==124)||(c==46&&nx==46)||(c==45&&nx==62) {
+                mem_put8(sp, 1, nx); mem_put8(sp, 2, 0); p = p + 1;
+            }
+            pure_add_tok(ctx, 4, sp, 0, ln);
+        }
+    }
+    pure_add_tok(ctx, 0, "", 0, ln);
+}
+
+fn p_is(ctx: int, s: int) -> int { return ctx[2] < ctx[1] && t_kind(ctx, ctx[2]) != 3 && s_eq(t_str(ctx, ctx[2]), s); }
+fn p_eat(ctx: int, s: int) -> int { if p_is(ctx, s) { ctx[2] = ctx[2] + 1; return 1; } return 0; }
+fn p_is_c(ctx: int, ch: int) -> int { return ctx[2] < ctx[1] && t_kind(ctx, ctx[2]) != 3 && mem_get8(t_str(ctx, ctx[2]), 0) == ch && mem_get8(t_str(ctx, ctx[2]), 1) == 0; }
+fn p_eat_c(ctx: int, ch: int) -> int { if p_is_c(ctx, ch) { ctx[2] = ctx[2] + 1; return 1; } return 0; }
+
+fn p_find_loc(ctx: int, nm: int) -> int {
+    let ln = ctx[15]; let mut i = ctx[17] - 1;
+    while i >= 0 { if s_eq(ln[i], nm) { return i; } i = i - 1; }
+    return -1;
+}
+fn p_add_loc(ctx: int, nm: int) -> int {
+    let ex = p_find_loc(ctx, nm); if ex >= 0 { return ex; }
+    let idx = ctx[17]; let ln = ctx[15]; let ls = ctx[16];
+    ln[idx] = nm; ls[idx] = 0; ctx[17] = idx + 1; return idx;
+}
+fn p_load_loc(ctx: int, dst: int, idx: int) {
+    if ctx[3] != 0 { if idx < 7 { a_mov(ctx, dst, 19 + idx); } else { a_ldr(ctx, dst, 29, 80 + (idx - 7) * 8); } }
+    else { if idx == 0 { x_mov_rr(ctx, dst, 3); } else if idx == 1 { x_mov_rr(ctx, dst, 13); } else { x_mov_rm(ctx, dst, 5, -(24 + (idx - 2) * 8)); } }
+}
+fn p_store_loc(ctx: int, idx: int, sr: int) {
+    if ctx[3] != 0 { if idx < 7 { a_mov(ctx, 19 + idx, sr); } else { a_str(ctx, sr, 29, 80 + (idx - 7) * 8); } }
+    else { if idx == 0 { x_mov_rr(ctx, 3, sr); } else if idx == 1 { x_mov_rr(ctx, 13, sr); } else { x_mov_mr(ctx, 5, -(24 + (idx - 2) * 8), sr); } }
+}
+fn p_mat(ctx: int, v: int, reg: int) {
+    if v[0] != 0 { if ctx[3] != 0 { a_imm64(ctx, reg, v[1]); } else { x_mov_i64(ctx, reg, v[1]); } }
+}
+fn p_push0(ctx: int) { if ctx[3] != 0 { a_imm12(ctx, 0xD1000000, 31, 31, 16); a_str(ctx, 0, 31, 0); } else { x_push(ctx, 0); } }
+fn p_pop0(ctx: int)  { if ctx[3] != 0 { a_ldr(ctx, 0, 31, 0); a_imm12(ctx, 0x91000000, 31, 31, 16); } else { x_pop(ctx, 0); } }
+fn p_lit_leaf(ctx: int) -> int {
+    let p = ctx[2]; if t_kind(ctx, p) != 2 { return 0; }
+    let nx = t_str(ctx, p + 1);
+    if s_eq(nx,"*")||s_eq(nx,"/")||s_eq(nx,"%")||s_eq(nx,"+")||s_eq(nx,"-")||s_eq(nx,"<<")||s_eq(nx,">>") { return 0; }
+    return 1;
+}
+fn p_emit_str(ctx: int, s: int, reg: int) {
+    let sl = s_len(s); let ro = ctx[6]; let rl = ctx[7];
+    for k in 0..sl { mem_put8(ro, rl + k, mem_get8(s, k)); }
+    mem_put8(ro, rl + sl, 0); ctx[7] = rl + sl + 1;
+    let sp = ctx[8]; let sc = ctx[9];
+    if ctx[3] != 0 { sp[sc*3]=ctx[5]; sp[sc*3+1]=reg; sp[sc*3+2]=rl; a_adr(ctx, reg, 0); }
+    else { let lp = x_lea_rip(ctx, reg); sp[sc*3]=lp; sp[sc*3+1]=ctx[5]; sp[sc*3+2]=rl; }
+    ctx[9] = sc + 1;
+}
+fn p_jfalse(ctx: int) -> int {
+    if ctx[3] != 0 { a_cmp_i(ctx, 0, 0); let p = ctx[5]; a_bcc(ctx, 0, 0); return p; }
+    x_alu_i32(ctx, 7, 0, 0); return x_jcc(ctx, 0x84);
+}
+fn p_patchj(ctx: int, poff: int, toff: int) {
+    if ctx[3] != 0 {
+        let rel = (toff - poff) / 4; let orig = c_get32(ctx, poff);
+        if (orig >> 26) == 5 { c_patch32(ctx, poff, 0x14000000 | (rel & 0x03FFFFFF)); }
+        else { c_patch32(ctx, poff, (orig & -16777185) | ((rel & 0x7FFFF) << 5)); } // -16777185 == 0xFF00001F
+    } else { c_patch32(ctx, poff, toff - (poff + 4)); }
+}
+
+fn p_call_args(ctx: int) -> int {
+    let mut argc = 0; let av = arena_alloc(16);
+    while p_is(ctx, ")") == 0 && ctx[2] < ctx[1] { let op=ctx[2];
+        p_expr(ctx, av); p_mat(ctx, av, 0); p_push0(ctx); argc = argc + 1; p_eat(ctx, ","); if ctx[2]==op { ctx[2]=ctx[2]+1; }
+    }
+    p_eat(ctx, ")");
+    let xr = arena_alloc(48); xr[0]=7; xr[1]=6; xr[2]=2; xr[3]=1; xr[4]=8; xr[5]=9;
+    let mut a = argc - 1;
+    while a >= 0 {
+        if ctx[3] != 0 { a_ldr(ctx, a, 31, 0); a_imm12(ctx, 0x91000000, 31, 31, 16); }
+        else { x_pop(ctx, xr[a]); }
+        a = a - 1;
+    }
+    return argc;
+}
+
+fn p_primary(ctx: int, out: int) {
+    let p = ctx[2]; let k = t_kind(ctx, p); let ts = t_str(ctx, p);
+    if k == 2 { out[0] = 1; out[1] = t_ival(ctx, p); ctx[2] = p + 1; return; }
+    if k == 3 { ctx[2] = p + 1; p_emit_str(ctx, ts, 0); out[0] = 0; out[1] = 0; return; }
+    if p_eat(ctx, "(") { p_expr(ctx, out); p_eat(ctx, ")"); return; }
+    if k == 1 {
+        ctx[2] = p + 1;
+        if s_eq(ts, "arena_alloc") && p_eat(ctx, "(") {
+            let sz = arena_alloc(16); p_expr(ctx, sz); p_eat(ctx, ")");
+            if ctx[3] != 0 {
+                if sz[0] != 0 { a_imm64(ctx, 1, (sz[1] + 7) & -8); }
+                else { a_imm12(ctx, 0x91000000, 0, 0, 7); a_imm64(ctx, 1, -8); a_rrr(ctx, 0x8A000000, 1, 0, 1); }
+                a_mov(ctx, 0, 27); a_rrr(ctx, 0x8B000000, 2, 27, 1); a_cmp(ctx, 2, 28); a_bcc(ctx, 8, 8); a_mov(ctx, 27, 2);
+            } else {
+                if sz[0] != 0 { x_mov_i64(ctx, 1, (sz[1] + 7) & -8); }
+                else { x_alu_i32(ctx, 0, 0, 7); x_mov_i64(ctx, 1, -8); x_op_rr(ctx, 0x21, 0, 1); x_mov_rr(ctx, 1, 0); }
+                x_mov_rr(ctx, 0, 14); x_mov_rr(ctx, 2, 14); x_op_rr(ctx, 0x01, 2, 1);
+                x_op_rr(ctx, 0x39, 2, 15); let jp = x_jcc(ctx, 0x87); x_mov_rr(ctx, 14, 2); c_patch32(ctx, jp, ctx[5] - (jp + 4));
+            }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if s_eq(ts, "sys_argc") && p_eat(ctx, "(") {
+            p_eat(ctx, ")"); if ctx[3] != 0 { a_ldr(ctx, 0, 26, 0); } else { x_mov_rm(ctx, 0, 12, 0); }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if s_eq(ts, "sys_argv") && p_eat(ctx, "(") {
+            p_call_args(ctx);
+            if ctx[3] != 0 { a_imm12(ctx,0x91000000,0,0,1); a_movz(ctx,1,3,0); a_rrr(ctx,0x9AC02000,0,0,1); a_rrr(ctx,0x8B000000,0,26,0); a_ldr(ctx,0,0,0); }
+            else { x_alu_i32(ctx,0,7,1); x_shl_i(ctx,7,3); x_op_rr(ctx,0x01,7,12); x_mov_rm(ctx,0,7,0); }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if s_eq(ts, "sys_time_ms") && p_eat(ctx, "(") {
+            p_eat(ctx, ")");
+            if ctx[3] != 0 {
+                a_imm12(ctx,0xD1000000,31,31,16); a_movz(ctx,0,1,0); a_imm12(ctx,0x91000000,1,31,0); a_movz(ctx,8,113,0); c_u32(ctx,0xD4000001);
+                a_ldr(ctx,0,31,0); a_ldr(ctx,1,31,8); a_imm12(ctx,0x91000000,31,31,16);
+                a_imm64(ctx,2,1000); a_rrr(ctx,0x9B007C00,0,0,2); a_imm64(ctx,2,1000000); a_rrr(ctx,0x9AC00C00,1,1,2); a_rrr(ctx,0x8B000000,0,0,1);
+            } else {
+                x_alu_i32(ctx,5,4,16); x_mov_i32(ctx,7,1); x_mov_rr(ctx,6,4); x_mov_i32(ctx,0,228); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+                x_mov_rm(ctx,0,4,0); x_mov_rm(ctx,1,4,8); x_alu_i32(ctx,0,4,16);
+                x_mov_i64(ctx,2,1000); x_imul(ctx,0,2); x_push(ctx,0); x_mov_rr(ctx,0,1); x_mov_i64(ctx,2,1000000); x_idiv(ctx,2); x_pop(ctx,2); x_op_rr(ctx,0x01,0,2);
+            }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if (s_eq(ts,"sys_open")||s_eq(ts,"sys_read")||s_eq(ts,"sys_write")||s_eq(ts,"sys_close")||s_eq(ts,"sys_chmod")) && p_eat(ctx,"(") {
+            p_call_args(ctx);
+            if ctx[3] != 0 {
+                if s_eq(ts,"sys_open") { a_mov(ctx,3,2); a_mov(ctx,2,1); a_mov(ctx,1,0); a_imm64(ctx,0,-100); a_movz(ctx,8,56,0); }
+                else if s_eq(ts,"sys_chmod") { a_movz(ctx,3,0,0); a_mov(ctx,2,1); a_mov(ctx,1,0); a_imm64(ctx,0,-100); a_movz(ctx,8,53,0); }
+                else { let nr = 57; if s_eq(ts,"sys_write") { nr=64; } else if s_eq(ts,"sys_read") { nr=63; } a_movz(ctx,8,nr,0); }
+                c_u32(ctx,0xD4000001);
+            } else {
+                let nr = 3; if s_eq(ts,"sys_open"){nr=2;} else if s_eq(ts,"sys_write"){nr=1;} else if s_eq(ts,"sys_read"){nr=0;} else if s_eq(ts,"sys_chmod"){nr=90;}
+                x_mov_i32(ctx,0,nr); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+            }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if (s_eq(ts,"mem_get64")||s_eq(ts,"mem_get8")||s_eq(ts,"mem_put64")||s_eq(ts,"mem_put8")) && p_eat(ctx,"(") {
+            p_call_args(ctx);
+            if ctx[3] != 0 {
+                if s_eq(ts,"mem_get64") { a_movz(ctx,3,3,0); a_rrr(ctx,0x9AC02000,1,1,3); a_rrr(ctx,0x8B000000,0,0,1); a_ldr(ctx,0,0,0); }
+                else if s_eq(ts,"mem_get8") { a_rrr(ctx,0x8B000000,0,0,1); a_ldrb(ctx,0,0); }
+                else if s_eq(ts,"mem_put64") { a_movz(ctx,3,3,0); a_rrr(ctx,0x9AC02000,1,1,3); a_rrr(ctx,0x8B000000,0,0,1); a_str(ctx,2,0,0); }
+                else { a_rrr(ctx,0x8B000000,0,0,1); a_strb(ctx,2,0); }
+            } else {
+                if s_eq(ts,"mem_get64") { x_shl_i(ctx,6,3); x_op_rr(ctx,0x01,7,6); x_mov_rm(ctx,0,7,0); }
+                else if s_eq(ts,"mem_get8") { x_op_rr(ctx,0x01,7,6); c_u8(ctx,0x48); c_u8(ctx,0x0F); c_u8(ctx,0xB6); c_u8(ctx,0x07); }
+                else if s_eq(ts,"mem_put64") { x_shl_i(ctx,6,3); x_op_rr(ctx,0x01,7,6); x_mov_mr(ctx,7,0,2); }
+                else { x_op_rr(ctx,0x01,7,6); c_u8(ctx,0x88); c_u8(ctx,0x17); }
+            }
+            out[0] = 0; out[1] = 0; return;
+        }
+        if p_eat(ctx, "(") {
+            p_call_args(ctx);
+            let cp = ctx[13]; let cc = ctx[14]; cp[cc*2] = ctx[5]; cp[cc*2+1] = ts; ctx[14] = cc + 1;
+            if ctx[3] != 0 { a_bl(ctx, 0); } else { c_u8(ctx,0xE8); c_u32(ctx,0); }
+            out[0] = 0; out[1] = 0; return;
+        }
+        let idx = p_find_loc(ctx, ts); if idx >= 0 { p_load_loc(ctx, 0, idx); }
+        if p_eat(ctx, "[") {
+            p_push0(ctx); let iv = arena_alloc(16); p_expr(ctx, iv); p_mat(ctx, iv, 0); p_eat(ctx, "]");
+            if ctx[3] != 0 { a_movz(ctx,2,3,0); a_rrr(ctx,0x9AC02000,1,0,2); p_pop0(ctx); a_rrr(ctx,0x8B000000,0,0,1); a_ldr(ctx,0,0,0); }
+            else { x_shl_i(ctx,0,3); x_pop(ctx,1); x_op_rr(ctx,0x01,1,0); x_mov_rm(ctx,0,1,0); }
+        }
+        out[0] = 0; out[1] = 0; return;
+    }
+    out[0] = 1; out[1] = 0;
+}
+
+fn p_unary(ctx: int, out: int) {
+    if p_eat(ctx, "-") {
+        p_unary(ctx, out); if out[0] != 0 { out[1] = -out[1]; return; }
+        if ctx[3] != 0 { a_rrr(ctx,0xCB000000,0,31,0); } else { x_rex(ctx,1,0,0,0); c_u8(ctx,0xF7); x_mrm(ctx,3,3,0); }
+        return;
+    }
+    if p_eat(ctx, "!") {
+        p_unary(ctx, out); if out[0] != 0 { if out[1]==0 { out[1]=1; } else { out[1]=0; } return; }
+        if ctx[3] != 0 { a_cmp_i(ctx,0,0); a_cset(ctx,0,0); } else { x_alu_i32(ctx,7,0,0); x_setcc(ctx,0x94); }
+        return;
+    }
+    p_primary(ctx, out);
+}
+
+fn p_binop(ctx: int, op: int, lv: int, rv: int, pushed: int) {
+    if lv[0] != 0 && rv[0] != 0 {
+        let a = lv[1]; let b = rv[1]; let mut r = 0;
+        if s_eq(op,"+") { r=a+b; } else if s_eq(op,"-") { r=a-b; } else if s_eq(op,"*") { r=a*b; }
+        else if s_eq(op,"/") { if b!=0 { r=a/b; } } else if s_eq(op,"%") { if b!=0 { r=a%b; } }
+        else if s_eq(op,"&") { r=a&b; } else if s_eq(op,"|") { r=a|b; } else if s_eq(op,"^") { r=a^b; }
+        else if s_eq(op,"<<") { r=a<<b; } else if s_eq(op,">>") { r=a>>b; }
+        else if s_eq(op,"==") { if a==b { r=1; } } else if s_eq(op,"!=") { if a!=b { r=1; } }
+        else if s_eq(op,"<") { if a<b { r=1; } } else if s_eq(op,"<=") { if a<=b { r=1; } }
+        else if s_eq(op,">") { if a>b { r=1; } } else if s_eq(op,">=") { if a>=b { r=1; } }
+        lv[0] = 1; lv[1] = r; return;
+    }
+    if rv[0] != 0 { if pushed != 0 { p_pop0(ctx); } p_mat(ctx, rv, 1); }
+    else if lv[0] != 0 { if ctx[3]!=0 { a_mov(ctx,1,0); } else { x_mov_rr(ctx,1,0); } p_mat(ctx, lv, 0); }
+    else { if ctx[3]!=0 { a_mov(ctx,1,0); } else { x_mov_rr(ctx,1,0); } p_pop0(ctx); }
+    if ctx[3] != 0 {
+        if s_eq(op,"+") { a_rrr(ctx,0x8B000000,0,0,1); } else if s_eq(op,"-") { a_rrr(ctx,0xCB000000,0,0,1); }
+        else if s_eq(op,"*") { a_rrr(ctx,0x9B007C00,0,0,1); } else if s_eq(op,"/") { a_rrr(ctx,0x9AC00C00,0,0,1); }
+        else if s_eq(op,"%") { a_rrr(ctx,0x9AC00C00,2,0,1); a_msub(ctx,0,2,1,0); }
+        else if s_eq(op,"&") { a_rrr(ctx,0x8A000000,0,0,1); } else if s_eq(op,"|") { a_rrr(ctx,0xAA000000,0,0,1); } else if s_eq(op,"^") { a_rrr(ctx,0xCA000000,0,0,1); }
+        else if s_eq(op,"<<") { a_rrr(ctx,0x9AC02000,0,0,1); } else if s_eq(op,">>") { a_rrr(ctx,0x9AC02800,0,0,1); }
+        else { a_cmp(ctx,0,1); let mut cc=0; if s_eq(op,"!="){cc=1;} else if s_eq(op,"<"){cc=0xB;} else if s_eq(op,"<="){cc=0xD;} else if s_eq(op,">"){cc=0xC;} else if s_eq(op,">="){cc=0xA;} a_cset(ctx,0,cc); }
+    } else {
+        if s_eq(op,"+") { x_op_rr(ctx,0x01,0,1); } else if s_eq(op,"-") { x_op_rr(ctx,0x29,0,1); }
+        else if s_eq(op,"*") { x_imul(ctx,0,1); } else if s_eq(op,"/") { x_idiv(ctx,1); } else if s_eq(op,"%") { x_idiv(ctx,1); x_mov_rr(ctx,0,2); }
+        else if s_eq(op,"&") { x_op_rr(ctx,0x21,0,1); } else if s_eq(op,"|") { x_op_rr(ctx,0x09,0,1); } else if s_eq(op,"^") { x_op_rr(ctx,0x31,0,1); }
+        else if s_eq(op,"<<") { x_sh_cl(ctx,4,0); } else if s_eq(op,">>") { x_sh_cl(ctx,7,0); }
+        else { x_op_rr(ctx,0x39,0,1); let mut cc=0x94; if s_eq(op,"!="){cc=0x95;} else if s_eq(op,"<"){cc=0x9C;} else if s_eq(op,"<="){cc=0x9E;} else if s_eq(op,">"){cc=0x9F;} else if s_eq(op,">="){cc=0x9D;} x_setcc(ctx,cc); }
+    }
+    lv[0] = 0; lv[1] = 0;
+}
+
+fn p_mul(ctx: int, out: int) { p_unary(ctx, out); while p_is(ctx,"*")||p_is(ctx,"/")||p_is(ctx,"%") { let op=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; let mut p=0; if out[0]==0 && p_lit_leaf(ctx)==0 { p_push0(ctx); p=1; } let rv=arena_alloc(16); p_unary(ctx,rv); p_binop(ctx,op,out,rv,p); } }
+fn p_add(ctx: int, out: int) { p_mul(ctx, out); while p_is(ctx,"+")||p_is(ctx,"-") { let op=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; let mut p=0; if out[0]==0 && p_lit_leaf(ctx)==0 { p_push0(ctx); p=1; } let rv=arena_alloc(16); p_mul(ctx,rv); p_binop(ctx,op,out,rv,p); } }
+fn p_bit(ctx: int, out: int) { p_add(ctx, out); while p_is(ctx,"&")||p_is(ctx,"|")||p_is(ctx,"^")||p_is(ctx,"<<")||p_is(ctx,">>") { let op=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; let mut p=0; if out[0]==0 && p_lit_leaf(ctx)==0 { p_push0(ctx); p=1; } let rv=arena_alloc(16); p_add(ctx,rv); p_binop(ctx,op,out,rv,p); } }
+fn p_cmp(ctx: int, out: int) { p_bit(ctx, out); while p_is(ctx,"==")||p_is(ctx,"!=")||p_is(ctx,"<")||p_is(ctx,"<=")||p_is(ctx,">")||p_is(ctx,">=") { let op=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; let mut p=0; if out[0]==0 && p_lit_leaf(ctx)==0 { p_push0(ctx); p=1; } let rv=arena_alloc(16); p_bit(ctx,rv); p_binop(ctx,op,out,rv,p); } }
+fn p_and(ctx: int, out: int) {
+    p_cmp(ctx, out);
+    while p_eat(ctx, "&&") {
+        p_mat(ctx, out, 0); let jf = p_jfalse(ctx); let rv = arena_alloc(16); p_cmp(ctx, rv); p_mat(ctx, rv, 0);
+        if ctx[3]!=0 { a_cmp_i(ctx,0,0); a_cset(ctx,0,1); let je=ctx[5]; a_b(ctx,0); p_patchj(ctx,jf,ctx[5]); a_movz(ctx,0,0,0); p_patchj(ctx,je,ctx[5]); }
+        else { x_alu_i32(ctx,7,0,0); x_setcc(ctx,0x95); let je=x_jmp(ctx); p_patchj(ctx,jf,ctx[5]); x_op_rr(ctx,0x31,0,0); p_patchj(ctx,je,ctx[5]); }
+        out[0] = 0; out[1] = 0;
+    }
+}
+fn p_expr(ctx: int, out: int) {
+    p_and(ctx, out);
+    while p_eat(ctx, "||") {
+        p_mat(ctx, out, 0); let mut jt = 0;
+        if ctx[3]!=0 { a_cmp_i(ctx,0,0); jt=ctx[5]; a_bcc(ctx,1,0); } else { x_alu_i32(ctx,7,0,0); jt=x_jcc(ctx,0x85); }
+        let rv = arena_alloc(16); p_and(ctx, rv); p_mat(ctx, rv, 0);
+        if ctx[3]!=0 { a_cmp_i(ctx,0,0); a_cset(ctx,0,1); let je=ctx[5]; a_b(ctx,0); p_patchj(ctx,jt,ctx[5]); a_movz(ctx,0,1,0); p_patchj(ctx,je,ctx[5]); }
+        else { x_alu_i32(ctx,7,0,0); x_setcc(ctx,0x95); let je=x_jmp(ctx); p_patchj(ctx,jt,ctx[5]); x_mov_i32(ctx,0,1); p_patchj(ctx,je,ctx[5]); }
+        out[0] = 0; out[1] = 0;
+    }
+}
+
+fn p_emit_say_str(ctx: int, s: int) {
+    let sl=s_len(s); let ro=ctx[6]; let rl=ctx[7]; for k in 0..sl { mem_put8(ro,rl+k,mem_get8(s,k)); } mem_put8(ro,rl+sl,10); ctx[7]=rl+sl+1;
+    let sp=ctx[8]; let sc=ctx[9];
+    if ctx[3]!=0 { a_movz(ctx,0,1,0); sp[sc*3]=ctx[5]; sp[sc*3+1]=1; sp[sc*3+2]=rl; a_adr(ctx,1,0); a_imm64(ctx,2,sl+1); a_movz(ctx,8,64,0); c_u32(ctx,0xD4000001); }
+    else { x_mov_i32(ctx,0,1); x_mov_i32(ctx,7,1); let lp=x_lea_rip(ctx,6); sp[sc*3]=lp; sp[sc*3+1]=ctx[5]; sp[sc*3+2]=rl; x_mov_i32(ctx,2,sl+1); c_u8(ctx,0x0F); c_u8(ctx,0x05); }
+    ctx[9]=sc+1;
+}
+fn p_emit_defers(ctx: int) {
+    let dc=ctx[21]; if dc==0 { return; } let sv=ctx[2]; let dp=ctx[20];
+    let mut d=dc-1; while d>=0 { ctx[2]=dp[d]; p_stmt(ctx); d=d-1; } ctx[2]=sv;
+}
+fn p_stmt(ctx: int) {
+    if p_eat(ctx, ";") { return; }
+    if p_is_c(ctx, 123) { p_block(ctx); return; }
+    if p_eat(ctx, "defer") { let dp=ctx[20]; let dc=ctx[21]; dp[dc]=ctx[2]; ctx[21]=dc+1; while ctx[2]<ctx[1] && p_eat(ctx,";")==0 { ctx[2]=ctx[2]+1; } return; }
+    if p_eat(ctx, "say_str") {
+        p_eat(ctx,"("); let v=arena_alloc(16); p_expr(ctx,v); p_mat(ctx,v,0); p_eat(ctx,")"); p_eat(ctx,";");
+        if ctx[3]!=0 { a_bl(ctx, ctx[23]-ctx[5]); } else { x_mov_rr(ctx,7,0); let cp=x_call(ctx); c_patch32(ctx,cp,ctx[23]-(cp+4)); } return;
+    }
+    if p_eat(ctx, "say") {
+        let p=ctx[2];
+        if t_kind(ctx,p)==3 { ctx[2]=p+1; p_emit_say_str(ctx, t_str(ctx,p)); }
+        else {
+            let mut is_s=0; if t_kind(ctx,p)==1 { let vi=p_find_loc(ctx,t_str(ctx,p)); if vi>=0 { let ls=ctx[16]; is_s=ls[vi]; } }
+            let v=arena_alloc(16); p_expr(ctx,v); p_mat(ctx,v,0); let mut tgt=ctx[22]; if is_s!=0 { tgt=ctx[23]; }
+            if ctx[3]!=0 { a_bl(ctx, tgt-ctx[5]); } else { x_mov_rr(ctx,7,0); let cp=x_call(ctx); c_patch32(ctx,cp,tgt-(cp+4)); }
+        }
+        p_eat(ctx,";"); return;
+    }
+    if p_eat(ctx, "let") || p_eat(ctx, "mut") {
+        p_eat(ctx,"mut"); let vn=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; if p_eat(ctx,":") { ctx[2]=ctx[2]+1; } p_eat(ctx,"=");
+        let mut is_s=0; if t_kind(ctx,ctx[2])==3 { is_s=1; } let v=arena_alloc(16); p_expr(ctx,v); p_mat(ctx,v,0);
+        let idx=p_add_loc(ctx,vn); let ls=ctx[16]; ls[idx]=is_s; p_store_loc(ctx,idx,0); p_eat(ctx,";"); return;
+    }
+    if p_eat(ctx, "return") {
+        if p_is(ctx,";")==0 && p_is_c(ctx,125)==0 { let v=arena_alloc(16); p_expr(ctx,v); p_mat(ctx,v,0); }
+        p_push0(ctx); p_emit_defers(ctx); p_pop0(ctx);
+        let rp=ctx[18]; let rc=ctx[19]; if ctx[3]!=0 { rp[rc]=ctx[5]; a_b(ctx,0); } else { rp[rc]=x_jmp(ctx); } ctx[19]=rc+1; p_eat(ctx,";"); return;
+    }
+    if p_eat(ctx, "if") {
+        let c=arena_alloc(16); p_expr(ctx,c); p_mat(ctx,c,0); let fj=p_jfalse(ctx); p_block(ctx);
+        if p_eat(ctx,"else") { let mut ej=0; if ctx[3]!=0{ej=ctx[5];a_b(ctx,0);} else{ej=x_jmp(ctx);} p_patchj(ctx,fj,ctx[5]); p_stmt(ctx); p_patchj(ctx,ej,ctx[5]); }
+        else { p_patchj(ctx,fj,ctx[5]); } return;
+    }
+    if p_eat(ctx, "while") {
+        let lt=ctx[5]; let c=arena_alloc(16); p_expr(ctx,c); p_mat(ctx,c,0); let ej=p_jfalse(ctx); p_block(ctx);
+        if ctx[3]!=0 { a_b(ctx,lt-ctx[5]); } else { let jp=x_jmp(ctx); c_patch32(ctx,jp,lt-(jp+4)); } p_patchj(ctx,ej,ctx[5]); return;
+    }
+    if p_eat(ctx, "for") {
+        let iv=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; p_eat(ctx,"in"); let sv=arena_alloc(16); p_expr(ctx,sv); p_mat(ctx,sv,0);
+        let ii=p_add_loc(ctx,iv); p_store_loc(ctx,ii,0); p_eat(ctx,".."); let ev=arena_alloc(16); p_expr(ctx,ev); p_mat(ctx,ev,0);
+        let en=arena_alloc(8); mem_put8(en,0,95); mem_put8(en,1,65+ctx[17]); mem_put8(en,2,0);
+        let ei=p_add_loc(ctx,en); p_store_loc(ctx,ei,0);
+        let lt=ctx[5]; p_load_loc(ctx,0,ii); p_load_loc(ctx,1,ei);
+        if ctx[3]!=0 { a_cmp(ctx,0,1); a_cset(ctx,0,0xB); } else { x_op_rr(ctx,0x39,0,1); x_setcc(ctx,0x9C); }
+        let ej=p_jfalse(ctx); p_block(ctx); p_load_loc(ctx,0,ii);
+        if ctx[3]!=0 { a_imm12(ctx,0x91000000,0,0,1); } else { x_alu_i32(ctx,0,0,1); }
+        p_store_loc(ctx,ii,0);
+        if ctx[3]!=0 { a_b(ctx,lt-ctx[5]); } else { let jp=x_jmp(ctx); c_patch32(ctx,jp,lt-(jp+4)); }
+        p_patchj(ctx,ej,ctx[5]); return;
+    }
+    if t_kind(ctx,ctx[2])==1 && s_eq(t_str(ctx,ctx[2]+1),"[") {
+        let an=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+2; let iv=arena_alloc(16); p_expr(ctx,iv); p_mat(ctx,iv,0); p_push0(ctx);
+        p_eat(ctx,"]"); p_eat(ctx,"="); let vv=arena_alloc(16); p_expr(ctx,vv); p_mat(ctx,vv,0); let ai=p_find_loc(ctx,an);
+        if ctx[3]!=0 { a_ldr(ctx,1,31,0); a_imm12(ctx,0x91000000,31,31,16); a_movz(ctx,2,3,0); a_rrr(ctx,0x9AC02000,1,1,2); p_load_loc(ctx,2,ai); a_rrr(ctx,0x8B000000,1,2,1); a_str(ctx,0,1,0); }
+        else { x_pop(ctx,1); x_shl_i(ctx,1,3); p_load_loc(ctx,2,ai); x_op_rr(ctx,0x01,1,2); x_mov_mr(ctx,1,0,0); }
+        p_eat(ctx,";"); return;
+    }
+    if t_kind(ctx,ctx[2])==1 && s_eq(t_str(ctx,ctx[2]+1),"=") {
+        let vn=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+2; let v=arena_alloc(16); p_expr(ctx,v); p_mat(ctx,v,0);
+        let idx=p_find_loc(ctx,vn); if idx>=0 { p_store_loc(ctx,idx,0); } p_eat(ctx,";"); return;
+    }
+    let dv=arena_alloc(16); p_expr(ctx,dv); p_eat(ctx,";");
+}
+fn p_block(ctx: int) { p_eat_c(ctx, 123); while p_is_c(ctx, 125) == 0 && ctx[2] < ctx[1] { let op=ctx[2]; p_stmt(ctx); if ctx[2]==op { ctx[2]=ctx[2]+1; } } p_eat_c(ctx, 125); }
+
+fn p_helpers(ctx: int) {
+    ctx[22] = ctx[5];
+    if ctx[3] != 0 {
+        a_imm12(ctx,0xD1000000,31,31,32); a_imm12(ctx,0x91000000,1,31,31); a_movz(ctx,2,10,0); a_strb(ctx,2,1);
+        a_movz(ctx,5,0,0); a_cmp_i(ctx,0,0); let sn=ctx[5]; a_bcc(ctx,0xA,0); a_movz(ctx,5,1,0); a_rrr(ctx,0xCB000000,0,31,0); p_patchj(ctx,sn,ctx[5]);
+        a_movz(ctx,3,10,0); let lt=ctx[5]; a_imm12(ctx,0xD1000000,1,1,1); a_rrr(ctx,0x9AC00C00,4,0,3); a_msub(ctx,2,4,3,0);
+        a_imm12(ctx,0x91000000,2,2,48); a_strb(ctx,2,1); a_mov(ctx,0,4); a_cmp_i(ctx,0,0); a_bcc(ctx,1,lt-ctx[5]);
+        a_cmp_i(ctx,5,0); let sm=ctx[5]; a_bcc(ctx,0,0); a_imm12(ctx,0xD1000000,1,1,1); a_movz(ctx,2,45,0); a_strb(ctx,2,1); p_patchj(ctx,sm,ctx[5]);
+        a_imm12(ctx,0x91000000,2,31,32); a_rrr(ctx,0xCB000000,2,2,1); a_movz(ctx,0,1,0); a_movz(ctx,8,64,0); c_u32(ctx,0xD4000001);
+        a_imm12(ctx,0x91000000,31,31,32); c_u32(ctx,0xD65F03C0);
+    } else {
+        x_alu_i32(ctx,5,4,32); x_lea_dp(ctx,1,4,31); c_u8(ctx,0xC6); c_u8(ctx,0x01); c_u8(ctx,10);
+        x_op_rr(ctx,0x31,8,8); x_mov_rr(ctx,0,7); x_alu_i32(ctx,7,0,0); let sn=x_jcc(ctx,0x8D);
+        x_mov_i32(ctx,8,1); x_rex(ctx,1,0,0,0); c_u8(ctx,0xF7); c_u8(ctx,0xD8); p_patchj(ctx,sn,ctx[5]); x_mov_i32(ctx,9,10);
+        let lt=ctx[5]; x_rex(ctx,1,0,0,1); c_u8(ctx,0xFF); c_u8(ctx,0xC9); x_idiv(ctx,9);
+        c_u8(ctx,0x80); c_u8(ctx,0xC2); c_u8(ctx,48); c_u8(ctx,0x88); c_u8(ctx,0x11); x_alu_i32(ctx,7,0,0); let lj=x_jcc(ctx,0x85); p_patchj(ctx,lj,lt);
+        x_alu_i32(ctx,7,8,0); let sm=x_jcc(ctx,0x84); x_rex(ctx,1,0,0,1); c_u8(ctx,0xFF); c_u8(ctx,0xC9); c_u8(ctx,0xC6); c_u8(ctx,0x01); c_u8(ctx,45); p_patchj(ctx,sm,ctx[5]);
+        x_lea_dp(ctx,2,4,32); x_op_rr(ctx,0x29,2,1); x_mov_rr(ctx,6,1); x_mov_i32(ctx,7,1); x_mov_i32(ctx,0,1); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+        x_alu_i32(ctx,0,4,32); c_u8(ctx,0xC3);
+    }
+    ctx[23] = ctx[5];
+    if ctx[3] != 0 {
+        a_mov(ctx,1,0); a_movz(ctx,2,0,0); let sl=ctx[5]; a_rrr(ctx,0x8B000000,3,1,2); a_ldrb(ctx,4,3);
+        a_cmp_i(ctx,4,0); let se=ctx[5]; a_bcc(ctx,0,0); a_imm12(ctx,0x91000000,2,2,1); a_b(ctx,sl-ctx[5]); p_patchj(ctx,se,ctx[5]);
+        a_movz(ctx,0,1,0); a_movz(ctx,8,64,0); c_u32(ctx,0xD4000001); a_imm12(ctx,0xD1000000,31,31,16); a_movz(ctx,2,10,0); a_strb(ctx,2,31);
+        a_movz(ctx,0,1,0); a_imm12(ctx,0x91000000,1,31,0); a_movz(ctx,2,1,0); a_movz(ctx,8,64,0); c_u32(ctx,0xD4000001);
+        a_imm12(ctx,0x91000000,31,31,16); c_u32(ctx,0xD65F03C0);
+    } else {
+        x_mov_rr(ctx,6,7); x_op_rr(ctx,0x31,2,2); let sl=ctx[5]; x_mov_rr(ctx,0,6); x_op_rr(ctx,0x01,0,2); c_u8(ctx,0x0F); c_u8(ctx,0xB6); c_u8(ctx,0x00);
+        x_alu_i32(ctx,7,0,0); let se=x_jcc(ctx,0x84); x_alu_i32(ctx,0,2,1); let sb=x_jmp(ctx); c_patch32(ctx,sb,sl-(sb+4)); p_patchj(ctx,se,ctx[5]);
+        x_mov_i32(ctx,7,1); x_mov_i32(ctx,0,1); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+        x_alu_i32(ctx,5,4,16); c_u8(ctx,0xC6); c_u8(ctx,0x04); c_u8(ctx,0x24); c_u8(ctx,10);
+        x_mov_rr(ctx,6,4); x_mov_i32(ctx,2,1); x_mov_i32(ctx,7,1); x_mov_i32(ctx,0,1); c_u8(ctx,0x0F); c_u8(ctx,0x05); x_alu_i32(ctx,0,4,16); c_u8(ctx,0xC3);
+    }
+}
+
+fn p_pro(ctx: int, pc: int) {
+    if ctx[3] != 0 {
+        a_imm12(ctx,0xD1000000,31,31,512); a_str(ctx,29,31,0); a_str(ctx,30,31,8);
+        for k in 0..7 { a_str(ctx,19+k,31,16+k*8); }
+        a_imm12(ctx,0x91000000,29,31,0); for p in 0..pc { p_store_loc(ctx,p,p); }
+    } else {
+        x_push(ctx,5); x_mov_rr(ctx,5,4); x_push(ctx,3); x_push(ctx,13); x_alu_i32(ctx,5,4,512);
+        let xr=arena_alloc(48); xr[0]=7; xr[1]=6; xr[2]=2; xr[3]=1; xr[4]=8; xr[5]=9; for p in 0..pc { p_store_loc(ctx,p,xr[p]); }
+    }
+}
+fn p_epi(ctx: int) {
+    p_push0(ctx); p_emit_defers(ctx); p_pop0(ctx); ctx[21]=0;
+    let ep=ctx[5]; let rp=ctx[18]; for i in 0..ctx[19] { p_patchj(ctx,rp[i],ep); } ctx[19]=0;
+    if ctx[3]!=0 { for k in 0..7 { a_ldr(ctx,19+k,31,16+k*8); } a_ldr(ctx,29,31,0); a_ldr(ctx,30,31,8); a_imm12(ctx,0x91000000,31,31,512); c_u32(ctx,0xD65F03C0); }
+    else { x_alu_i32(ctx,0,4,512); x_pop(ctx,13); x_pop(ctx,3); x_pop(ctx,5); c_u8(ctx,0xC3); }
+}
+
+fn main() {
+    let argc = sys_argc();
+    let mut base = 1;
+    let a1 = sys_argv(1);
+    if a1 != 0 && mem_get8(a1, 0) == 47 && mem_get8(a1, 1) == 100 && mem_get8(a1, 5) == 47 { base = 2; }
+    let in_p = sys_argv(base);
+    if in_p == 0 { say "usage: jpp_pure <in.jpp> <out>"; return 0; }
+    let mut out_p = "./a.out";
+    let a_next = sys_argv(base + 1);
+    if a_next != 0 {
+        if s_eq(a_next, "-o") && sys_argv(base + 2) != 0 { out_p = sys_argv(base + 2); }
+        else { out_p = a_next; }
+    }
+
+    let fd = sys_open(in_p, 0, 0); if fd < 0 { say "error: open"; return 1; }
+    let src = arena_alloc(262144); let mut sl = 0;
+    let mut nr = 1; while sl < 260000 && nr > 0 { nr = sys_read(fd, src + sl, 4096); if nr > 0 { sl = sl + nr; } }
+    mem_put8(src, sl, 0); sys_close(fd);
+
+    let ctx = arena_alloc(256);
+    ctx[0] = arena_alloc(2097152); ctx[4] = arena_alloc(524288); ctx[6] = arena_alloc(65536);
+    ctx[8] = arena_alloc(24576); ctx[10] = arena_alloc(2048); ctx[11] = arena_alloc(2048);
+    ctx[13] = arena_alloc(65536); ctx[15] = arena_alloc(512); ctx[16] = arena_alloc(512);
+    ctx[18] = arena_alloc(512); ctx[20] = arena_alloc(128);
+
+    // Auto-detect target arch from own ELF64 e_machine header (0xB7=ARM64, 0x3E=x86_64)
+    let sfd = sys_open(sys_argv(0), 0, 0);
+    if sfd >= 0 { let hdr = arena_alloc(32); sys_read(sfd, hdr, 24); sys_close(sfd); if mem_get8(hdr, 18) == 0xB7 { ctx[3] = 1; } }
+
+    pure_tokenize(ctx, src);
+
+    let cp = ctx[13];
+    if ctx[3] != 0 {
+        a_imm12(ctx,0x91000000,26,31,0); a_movz(ctx,0,0,0); a_movz(ctx,1,0x100,1); a_movz(ctx,2,3,0); a_movz(ctx,3,0x22,0);
+        a_movn(ctx,4,0,0); a_movz(ctx,5,0,0); a_movz(ctx,8,222,0); c_u32(ctx,0xD4000001);
+        a_mov(ctx,27,0); a_movz(ctx,1,0x100,1); a_rrr(ctx,0x8B000000,28,0,1);
+        cp[0]=ctx[5]; cp[1]="main"; ctx[14]=1; a_bl(ctx,0); a_movz(ctx,8,93,0); c_u32(ctx,0xD4000001);
+    } else {
+        x_mov_rr(ctx,12,4); x_mov_i32(ctx,0,9); x_op_rr(ctx,0x31,7,7); x_mov_i32(ctx,6,0x1000000); x_mov_i32(ctx,2,3);
+        x_mov_i32(ctx,10,0x22); x_mov_i64(ctx,8,-1); x_op_rr(ctx,0x31,9,9); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+        x_mov_rr(ctx,14,0); x_lea_dp(ctx,15,0,0x1000000);
+        cp[0]=x_call(ctx); cp[1]="main"; ctx[14]=1; x_mov_rr(ctx,7,0); x_mov_i32(ctx,0,60); c_u8(ctx,0x0F); c_u8(ctx,0x05);
+    }
+    p_helpers(ctx);
+
+    let mut has_fn = 0; for k in 0..ctx[1] { if s_eq(t_str(ctx, k), "fn") { has_fn = 1; } }
+    let fns = ctx[10]; let fos = ctx[11];
+    if has_fn == 0 {
+        fns[0]="main"; fos[0]=ctx[5]; ctx[12]=1; p_pro(ctx,0);
+        while ctx[2] < ctx[1] { if p_eat(ctx,"import") { while ctx[2]<ctx[1] && p_eat(ctx,";")==0 { ctx[2]=ctx[2]+1; } } else { p_stmt(ctx); } }
+        if ctx[3]!=0 { a_movz(ctx,0,0,0); } else { x_op_rr(ctx,0x31,0,0); } p_epi(ctx);
+    } else {
+        while ctx[2] < ctx[1] {
+            if p_eat(ctx,"fn") {
+                let fnm=t_str(ctx,ctx[2]); ctx[2]=ctx[2]+1; let fc=ctx[12]; fns[fc]=fnm; fos[fc]=ctx[5]; ctx[12]=fc+1;
+                ctx[17]=0; ctx[19]=0; ctx[21]=0; let mut pc=0; p_eat(ctx,"(");
+                while p_is(ctx,")")==0 && ctx[2]<ctx[1] { p_add_loc(ctx,t_str(ctx,ctx[2])); ctx[2]=ctx[2]+1; pc=pc+1; if p_eat(ctx,":"){ctx[2]=ctx[2]+1;} p_eat(ctx,","); }
+                p_eat(ctx,")"); if p_eat(ctx,"->"){ctx[2]=ctx[2]+1;} p_pro(ctx,pc); p_block(ctx); p_epi(ctx);
+            } else { ctx[2]=ctx[2]+1; }
+        }
+    }
+
+    for c in 0..ctx[14] {
+        let mut toff=0; for fi in 0..ctx[12] { if s_eq(fns[fi], cp[c*2+1]) { toff=fos[fi]; } }
+        let po = cp[c*2];
+        if ctx[3]!=0 { c_patch32(ctx, po, 0x94000000 | (((toff - po) / 4) & 0x03FFFFFF)); }
+        else { c_patch32(ctx, po, toff - (po + 4)); }
+    }
+    let rob = ctx[5]; let ro = ctx[6]; for i in 0..ctx[7] { c_u8(ctx, mem_get8(ro, i)); }
+    let sp = ctx[8];
+    for i in 0..ctx[9] {
+        let tgt = rob + sp[i*3+2];
+        if ctx[3]!=0 { let io=sp[i*3]; let reg=sp[i*3+1]; let rel=tgt-io; c_patch32(ctx,io,0x10000000|((rel&3)<<29)|(((rel>>2)&0x7FFFF)<<5)|(reg&31)); }
+        else { c_patch32(ctx, sp[i*3], tgt - sp[i*3+1]); }
+    }
+    if pure_write_elf64(ctx, out_p) == 0 { say "error: write"; return 1; }
+    return 0;
+}

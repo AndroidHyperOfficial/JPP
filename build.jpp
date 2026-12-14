@@ -1,0 +1,65 @@
+import jpp_std;
+import jpp_native_backend;
+import nativevm;
+
+fn write_test_jar(path: char*) {
+    ByteBuf cls = ByteBuf_new(1024);
+    ByteBuf_u32_le(&cls, (int64_t)0xBEBAFECA);
+    ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 52);
+    ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 20);
+    char* utfs[20];
+    utfs[1]="HelloJava"; utfs[3]="java/lang/Object"; utfs[5]="main"; utfs[6]="([Ljava/lang/String;)V";
+    utfs[7]="Code"; utfs[8]="java/lang/System"; utfs[10]="out"; utfs[11]="Ljava/io/PrintStream;";
+    utfs[14]="java/io/PrintStream"; utfs[16]="println"; utfs[17]="(I)V";
+    for (int64_t idx = 1; idx < 20; idx++) {
+        if (idx==1||idx==3||idx==5||idx==6||idx==7||idx==8||idx==10||idx==11||idx==14||idx==16||idx==17) {
+            int64_t l = (int64_t)strlen(utfs[idx]);
+            ByteBuf_u8(&cls, 1); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, l);
+            for (int64_t k = 0; k < l; k++) ByteBuf_u8(&cls, (int64_t)utfs[idx][k]);
+        } else if (idx==2||idx==4||idx==9||idx==15) { ByteBuf_u8(&cls, 7); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, idx - 1); }
+        else if (idx==12) { ByteBuf_u8(&cls, 12); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 10); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 11); }
+        else if (idx==13) { ByteBuf_u8(&cls, 9); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 9); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 12); }
+        else if (idx==18) { ByteBuf_u8(&cls, 12); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 16); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 17); }
+        else if (idx==19) { ByteBuf_u8(&cls, 10); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 15); ByteBuf_u8(&cls, 0); ByteBuf_u8(&cls, 18); }
+    }
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,1); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,2);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,4); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,1);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,9); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,5);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,6); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,1);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,7);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,40);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,4); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,3);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,28);
+    uint8_t bc[28] = {
+        0x03,0x3C,0x04,0x3D,0x1C,0x10,100,0xA3,0x00,13,
+        0x1B,0x1C,0x60,0x3C,0x84,2,1,0xA7,0xFF,0xF3,
+        0xB2,0x00,13,0x1B,0xB6,0x00,19,0xB1
+    };
+    for (int64_t i = 0; i < 28; i++) ByteBuf_u8(&cls, (int64_t)bc[i]);
+    ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0); ByteBuf_u8(&cls,0);
+
+    ByteBuf jar = ByteBuf_new(2048); char* ename = "HelloJava.class";
+    ByteBuf_u32_le(&jar, (int64_t)0x04034B50);
+    ByteBuf_u16_le(&jar, 20); ByteBuf_u16_le(&jar, 0); ByteBuf_u16_le(&jar, 0);
+    ByteBuf_u16_le(&jar, 0);  ByteBuf_u16_le(&jar, 0); ByteBuf_u32_le(&jar, 0);
+    ByteBuf_u32_le(&jar, cls.len); ByteBuf_u32_le(&jar, cls.len);
+    ByteBuf_u16_le(&jar, 15); ByteBuf_u16_le(&jar, 0);
+    for (int64_t i = 0; i < 15; i++) ByteBuf_u8(&jar, (int64_t)ename[i]);
+    for (int64_t i = 0; i < cls.len; i++) ByteBuf_u8(&jar, cls.data[i]);
+    ByteBuf_write_exec(&jar, path); free(cls.data); free(jar.data);
+}
+
+fn main(argc: int, argv: char**) -> int {
+    int64_t code[16];
+    code[0]=nvm_asbx(3,0,0); code[1]=nvm_asbx(3,1,1); code[2]=nvm_asbx(3,3,10000);
+    code[3]=nvm_abc(0x22,2,1,3); code[4]=nvm_asbx(0x31,2,3); code[5]=nvm_abc(0x10,0,0,1);
+    code[6]=nvm_asbx(0x14,1,1); code[7]=nvm_asbx(0x30,0,-5); code[8]=nvm_abc(0x41,0,0,0);
+    NvmProgram prog = { code, 9, 0, 0, 0, 0, 0, 0 };
+    nvm_jit_compile(&prog);
+    printf("[nativevm reg-promoted JIT] sum(1..10000) = %lld\n", (long long)nvm_run(&prog));
+    nvm_save_cache("./sum10k.nvmc", &prog, 0xCAFEBABE);
+    write_test_jar("./hello_java.jar");
+    println("[build] hello_java.jar generated.");
+    return 0;
+}

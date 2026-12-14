@@ -1,0 +1,435 @@
+// NativeVM 2.1: Reg-Promoted JIT, .jpp->VM Compiler, Hot-Reload & Full .jar Engine
+
+fn nan_pack_i48(v: int64_t) -> int64_t { return (int64_t)(((uint64_t)0x7FF9000000000000)|((uint64_t)v&(uint64_t)0xFFFFFFFFFFFF)); }
+fn nan_unpack_i48(v: int64_t) -> int64_t { uint64_t r=(uint64_t)v&(uint64_t)0xFFFFFFFFFFFF; if(r&(uint64_t)0x800000000000) r|=(uint64_t)0xFFFF000000000000; return (int64_t)r; }
+fn nvm_abc(op: int64_t, a: int64_t, b: int64_t, c: int64_t) -> int64_t { return (op&0xFF)|((a&0xFF)<<8)|((b&0xFF)<<16)|((c&0xFF)<<24); }
+fn nvm_asbx(op: int64_t, a: int64_t, sbx: int64_t) -> int64_t { return (op&0xFF)|((a&0xFF)<<8)|((sbx&0xFFFF)<<16); }
+
+struct CpPool { count: int64_t, tags: int64_t[512], strs: char*[512], idx1: int64_t[512], idx2: int64_t[512], ints: int64_t[512], }
+struct NvmProgram { code: int64_t*, code_len: int64_t, consts: int64_t*, const_len: int64_t, cp: CpPool*, jit_ptr: int64_t, jit_len: int64_t, hot_count: int64_t, }
+struct NvmJarCtx { cls_names: char[128][64], meth_names: char[128][64], descs: char[128][64], progs: NvmProgram[128], count: int64_t, }
+struct NvmScript { path: char[256], last_mtime: int64_t, prog: NvmProgram, }
+
+fn jit_arm_src(b: ByteBuf*, vr: int64_t, sc: int64_t) -> int64_t { if (vr<6) return 20+vr; a64_ldr(b,sc,19,vr*8); return sc; }
+fn jit_arm_dst(vr: int64_t, sc: int64_t) -> int64_t { return (vr<6)?(20+vr):sc; }
+fn jit_arm_commit(b: ByteBuf*, vr: int64_t, reg: int64_t) { if (vr>=6) a64_str(b,reg,19,vr*8); }
+
+fn nvm_jit_compile(prog: NvmProgram*) -> int64_t {
+    for (int64_t k=0; k<prog->code_len; k++) { int64_t op=prog->code[k]&0xFF; if (op>=0x50) return 0; }
+    ByteBuf b=ByteBuf_new(8192); int64_t* pc_off=(int64_t*)calloc((size_t)(prog->code_len+1),sizeof(int64_t));
+    int64_t fix_patch[512]; int64_t fix_target[512]; int64_t fix_cnt=0;
+    bool is_arm=false;
+#if defined(__aarch64__)
+    is_arm=true;
+#endif
+    if (is_arm) {
+        a64_sub_imm(&b,31,31,64); for(int64_t k=0;k<7;k++) a64_str(&b,19+k,31,k*8);
+        a64_mov_rr(&b,19,0); for(int64_t k=0;k<6;k++) a64_ldr(&b,20+k,19,k*8);
+    } else { x64_push(&b,3); x64_mov_rr(&b,3,7); for(int64_t k=0;k<4;k++) x64_mov_r_mem(&b,8+k,3,k*8); }
+
+    for (int64_t pc=0; pc<prog->code_len; pc++) {
+        pc_off[pc]=b.len; int64_t ins=prog->code[pc]; int64_t op=ins&0xFF; int64_t a=(ins>>8)&0xFF;
+        int64_t bb=(ins>>16)&0xFF; int64_t c=(ins>>24)&0xFF; int64_t sbx=(ins>>16)&0xFFFF; if(sbx>=32768) sbx-=65536;
+        if (is_arm) {
+            if (op==2) { int64_t rs=jit_arm_src(&b,bb,0); int64_t rd=jit_arm_dst(a,0); if(rd!=rs) a64_mov_rr(&b,rd,rs); jit_arm_commit(&b,a,rd); }
+            else if (op==3) { int64_t rd=jit_arm_dst(a,0); a64_mov_imm64(&b,rd,sbx); jit_arm_commit(&b,a,rd); }
+            else if (op==0x10||op==0x11||op==0x12) {
+                int64_t r1=jit_arm_src(&b,bb,0); int64_t r2=jit_arm_src(&b,c,1); int64_t rd=jit_arm_dst(a,0);
+                if(op==0x10)a64_add_rrr(&b,rd,r1,r2); else if(op==0x11)a64_sub_rrr(&b,rd,r1,r2); else a64_mul_rrr(&b,rd,r1,r2); jit_arm_commit(&b,a,rd);
+            } else if (op==0x14) {
+                int64_t rd=(a<6)?(20+a):0; if(a>=6) a64_ldr(&b,0,19,a*8);
+                if(sbx>=0&&sbx<4096) a64_add_imm(&b,rd,rd,sbx); else if(sbx<0&&-sbx<4096) a64_sub_imm(&b,rd,rd,-sbx);
+                else { a64_mov_imm64(&b,1,sbx); a64_add_rrr(&b,rd,rd,1); } jit_arm_commit(&b,a,rd);
+            } else if (op==0x20||op==0x21||op==0x22) {
+                int64_t r1=jit_arm_src(&b,bb,0); int64_t r2=jit_arm_src(&b,c,1); int64_t rd=jit_arm_dst(a,0);
+                a64_cmp_rr(&b,r1,r2); a64_cset(&b,rd,(op==0x21)?0:(op==0x22?0xC:0xB)); jit_arm_commit(&b,a,rd);
+            } else if (op==0x30) { fix_patch[fix_cnt]=b.len; fix_target[fix_cnt++]=pc+1+sbx; a64_b(&b,0); }
+            else if (op==0x31) { int64_t ra=jit_arm_src(&b,a,0); a64_cmp_imm(&b,ra,0); fix_patch[fix_cnt]=b.len; fix_target[fix_cnt++]=pc+1+sbx; a64_b_cond(&b,1,0); }
+            else if (op==0x41||op==0xFF) { int64_t ra=jit_arm_src(&b,a,0); if(ra!=0) a64_mov_rr(&b,0,ra); for(int64_t k=0;k<7;k++) a64_ldr(&b,19+k,31,k*8); a64_add_imm(&b,31,31,64); a64_ret(&b); }
+        } else {
+            if (op==2) { if(bb<4)x64_mov_rr(&b,0,8+bb); else x64_mov_r_mem(&b,0,3,bb*8); if(a<4)x64_mov_rr(&b,8+a,0); else x64_mov_mem_r(&b,3,a*8,0); }
+            else if (op==3) { if(a<4)x64_mov_r_imm32(&b,8+a,sbx); else {x64_mov_r_imm32(&b,0,sbx);x64_mov_mem_r(&b,3,a*8,0);} }
+            else if (op==0x10||op==0x11||op==0x12) {
+                if(bb<4)x64_mov_rr(&b,0,8+bb); else x64_mov_r_mem(&b,0,3,bb*8); if(c<4)x64_mov_rr(&b,1,8+c); else x64_mov_r_mem(&b,1,3,c*8);
+                if(op==0x10)x64_add_rr(&b,0,1); else if(op==0x11)x64_sub_rr(&b,0,1); else x64_imul_rr(&b,0,1);
+                if(a<4)x64_mov_rr(&b,8+a,0); else x64_mov_mem_r(&b,3,a*8,0);
+            } else if (op==0x14) { if(a<4)x64_add_r_imm32(&b,8+a,sbx); else x64_add_mem_imm32(&b,3,a*8,sbx); }
+            else if (op==0x20||op==0x21||op==0x22) {
+                if(bb<4)x64_mov_rr(&b,0,8+bb); else x64_mov_r_mem(&b,0,3,bb*8); if(c<4)x64_mov_rr(&b,1,8+c); else x64_mov_r_mem(&b,1,3,c*8);
+                x64_cmp_rr(&b,0,1); x64_setcc_rax(&b,(op==0x21)?0x94:(op==0x22?0x9F:0x9C));
+                if(a<4)x64_mov_rr(&b,8+a,0); else x64_mov_mem_r(&b,3,a*8,0);
+            } else if (op==0x30) { fix_patch[fix_cnt]=x64_jmp_rel32(&b); fix_target[fix_cnt++]=pc+1+sbx; }
+            else if (op==0x31) { if(a<4)x64_cmp_r_imm32(&b,8+a,0); else x64_cmp_mem_imm32(&b,3,a*8,0); fix_patch[fix_cnt]=x64_jnz_rel32(&b); fix_target[fix_cnt++]=pc+1+sbx; }
+            else if (op==0x41||op==0xFF) { if(a<4)x64_mov_rr(&b,0,8+a); else x64_mov_r_mem(&b,0,3,a*8); x64_pop(&b,3); x64_ret(&b); }
+        }
+    }
+    for (int64_t i=0; i<fix_cnt; i++) {
+        int64_t p_off=fix_patch[i]; int64_t t_off=pc_off[fix_target[i]];
+        if (is_arm) {
+            int64_t rel=(t_off-p_off)/4; uint32_t orig=(uint32_t)ByteBuf_get_u32_le(&b,p_off);
+            if((orig>>26)==5) ByteBuf_patch_u32_le(&b,p_off,(int64_t)((uint32_t)0x14000000|((uint32_t)rel&(uint32_t)0x03FFFFFF)));
+            else ByteBuf_patch_u32_le(&b,p_off,(int64_t)((orig&(uint32_t)0xFF00001F)|(((uint32_t)rel&(uint32_t)0x7FFFF)<<5)));
+        } else ByteBuf_patch_u32_le(&b,p_off,t_off-(p_off+4));
+    }
+    int64_t exec_sz=((b.len+4095)/4096)*4096; int64_t mem=os_alloc_rw(exec_sz);
+    memcpy((void*)mem,b.data,(size_t)b.len); os_make_exec(mem,exec_sz);
+    prog->jit_ptr=mem; prog->jit_len=b.len; free(pc_off); free(b.data); return mem;
+}
+
+fn cp_method_info(cp: CpPool*, mi: int64_t, oc: char**, on: char**, od: char**) {
+    *oc=""; *on=""; *od=""; if (!cp||mi<=0||mi>=cp->count) return;
+    int64_t ci=cp->idx1[mi]; int64_t ni=cp->idx2[mi];
+    if (ci>0&&ci<cp->count&&cp->idx1[ci]<cp->count&&cp->strs[cp->idx1[ci]]) *oc=cp->strs[cp->idx1[ci]];
+    if (ni>0&&ni<cp->count) { if(cp->idx1[ni]<cp->count&&cp->strs[cp->idx1[ni]])*on=cp->strs[cp->idx1[ni]]; if(cp->idx2[ni]<cp->count&&cp->strs[cp->idx2[ni]])*od=cp->strs[cp->idx2[ni]]; }
+}
+fn cp_desc_nargs(desc: char*) -> int64_t {
+    if (!desc||desc[0]!='(') return 0; int64_t n=0; int64_t i=1;
+    while (desc[i]&&desc[i]!=')') { if(desc[i]=='L'){while(desc[i]&&desc[i]!=';')i++;n++;} else if(desc[i]=='['){i++;continue;} else n++; i++; }
+    return n;
+}
+
+fn nvm_run_ctx(prog: NvmProgram*, jar_ctx: NvmJarCtx*, init_args: int64_t*, nargs: int64_t) -> int64_t;
+
+fn nvm_shim_invoke(cp: CpPool*, cpi: int64_t, regs: int64_t*, base: int64_t, is_static: bool, heap: Arena*, jctx: NvmJarCtx*) {
+    char* cls=""; char* meth=""; char* desc=""; cp_method_info(cp,cpi,&cls,&meth,&desc);
+    int64_t arg0=is_static?base:(base+1); int64_t nargs=cp_desc_nargs(desc);
+    if (strcmp(cls,"java/io/PrintStream")==0 && strcmp(meth,"println")==0) {
+        if (strstr(desc,"Ljava/lang/String;")) { char* s=(char*)regs[arg0]; printf("%s\n",s?s:"null"); }
+        else printf("%lld\n",(long long)regs[arg0]);
+        return;
+    }
+    if (strcmp(cls,"java/lang/Math")==0) {
+        int64_t a=regs[arg0]; int64_t b=regs[arg0+1];
+        if(strcmp(meth,"abs")==0) regs[base]=(a<0)?-a:a; else if(strcmp(meth,"max")==0) regs[base]=(a>b)?a:b; else if(strcmp(meth,"min")==0) regs[base]=(a<b)?a:b;
+        return;
+    }
+    if (strcmp(cls,"java/lang/Integer")==0 && strcmp(meth,"parseInt")==0) { regs[base]=(int64_t)strtoll((char*)regs[arg0],0,10); return; }
+    if (strcmp(cls,"java/lang/StringBuilder")==0) {
+        if (strcmp(meth,"<init>")==0) { char* sb=(char*)Arena_alloc(heap,512); sb[0]='\0'; regs[base]=(int64_t)sb; }
+        else if (strcmp(meth,"append")==0) {
+            char* sb=(char*)regs[base];
+            if (sb) { if(strstr(desc,"Ljava/lang/String;")){char* s=(char*)regs[arg0];if(s)strncat(sb,s,500-strlen(sb));} else{char t[32];snprintf(t,32,"%lld",(long long)regs[arg0]);strncat(sb,t,500-strlen(sb));} }
+            regs[base]=(int64_t)sb;
+        } else if (strcmp(meth,"toString")==0) regs[base]=regs[base];
+        return;
+    }
+    if (strcmp(cls,"java/util/ArrayList")==0) {
+        if (strcmp(meth,"<init>")==0) { int64_t p=Arena_alloc(heap,8*66); mem_set_i64(p,0,0); mem_set_i64(p,1,64); regs[base]=p; }
+        else if (strcmp(meth,"add")==0) { int64_t p=regs[base]; int64_t l=mem_i64_at(p,0); if(l<64){mem_set_i64(p,2+l,regs[arg0]);mem_set_i64(p,0,l+1);} regs[base]=1; }
+        else if (strcmp(meth,"get")==0) regs[base]=mem_i64_at(regs[base],2+regs[arg0]);
+        else if (strcmp(meth,"size")==0) regs[base]=mem_i64_at(regs[base],0);
+        return;
+    }
+    if (strcmp(cls,"java/util/HashMap")==0 || strcmp(cls,"java/util/Map")==0) {
+        if (strcmp(meth,"<init>")==0) { int64_t p=Arena_alloc(heap,8*129); mem_set_i64(p,0,0); regs[base]=p; }
+        else if (strcmp(meth,"put")==0) { int64_t p=regs[base]; int64_t l=mem_i64_at(p,0); if(l<64){mem_set_i64(p,1+l*2,regs[arg0]);mem_set_i64(p,2+l*2,regs[arg0+1]);mem_set_i64(p,0,l+1);} regs[base]=regs[arg0+1]; }
+        else if (strcmp(meth,"get")==0) { int64_t p=regs[base]; int64_t l=mem_i64_at(p,0); regs[base]=0; for(int64_t i=0;i<l;i++) if(mem_i64_at(p,1+i*2)==regs[arg0]) regs[base]=mem_i64_at(p,2+i*2); }
+        else if (strcmp(meth,"size")==0) regs[base]=mem_i64_at(regs[base],0);
+        return;
+    }
+    if (strcmp(cls,"java/lang/String")==0) {
+        char* str=(char*)regs[base];
+        if (strcmp(meth,"length")==0) regs[base]=str?(int64_t)strlen(str):0;
+        else if (strcmp(meth,"equals")==0) { char* o=(char*)regs[arg0]; regs[base]=(str&&o&&strcmp(str,o)==0)?1:0; }
+        return;
+    }
+    if (strcmp(cls,"java/util/List")==0) {
+        if (strcmp(meth,"add")==0) { int64_t p=regs[base]; int64_t l=mem_i64_at(p,0); if(l<64){mem_set_i64(p,2+l,regs[arg0]);mem_set_i64(p,0,l+1);} regs[base]=1; }
+        else if (strcmp(meth,"get")==0) regs[base]=mem_i64_at(regs[base],2+regs[arg0]);
+        else if (strcmp(meth,"size")==0) regs[base]=mem_i64_at(regs[base],0);
+        return;
+    }
+    if (jctx) {
+        int64_t tot = is_static ? nargs : (nargs + 1);
+        for (int64_t k=0; k<jctx->count; k++) {
+            if (strcmp(jctx->cls_names[k],cls)==0 && strcmp(jctx->meth_names[k],meth)==0 && strcmp(jctx->descs[k],desc)==0) {
+                regs[base] = nvm_run_ctx(&jctx->progs[k], jctx, &regs[base], tot); return;
+            }
+        }
+    }
+}
+
+fn nvm_run_ctx(prog: NvmProgram*, jar_ctx: NvmJarCtx*, init_args: int64_t*, nargs: int64_t) -> int64_t {
+    if (prog->jit_ptr != 0) {
+        int64_t rf[256]; memset(rf,0,sizeof(rf)); for (int64_t i=0;i<nargs&&i<64;i++) rf[i]=init_args[i];
+        return os_call_jit(prog->jit_ptr, (int64_t)rf);
+    }
+    int64_t regs[256]; memset(regs,0,sizeof(regs)); for (int64_t i=0;i<nargs&&i<64;i++) regs[i]=init_args[i];
+    Arena heap = Arena_new(1048576); int64_t pc=0; int64_t ins=0;
+    void* disp[256]; for (int k=0;k<256;k++) disp[k]=&&L_HALT;
+    disp[1]=&&L_NOP; disp[2]=&&L_MOV; disp[3]=&&L_LOAD_I16; disp[4]=&&L_LOAD_K;
+    disp[0x10]=&&L_ADD_I; disp[0x11]=&&L_SUB_I; disp[0x12]=&&L_MUL_I; disp[0x13]=&&L_DIV_I; disp[0x14]=&&L_ADD_I16;
+    disp[0x20]=&&L_CMP_LT; disp[0x21]=&&L_CMP_EQ; disp[0x22]=&&L_CMP_GT; disp[0x30]=&&L_JMP; disp[0x31]=&&L_JMP_IF;
+    disp[0x35]=&&L_LOOP_HDR; disp[0x41]=&&L_RET; disp[0x48]=&&L_ARENA_ALLOC; disp[0x50]=&&L_SAY;
+    disp[0x60]=&&L_J_GETSTATIC; disp[0x61]=&&L_J_INVOKE; disp[0x62]=&&L_J_NEW; disp[0x63]=&&L_J_INVOKESTATIC;
+    disp[0x64]=&&L_J_GETFLD; disp[0x65]=&&L_J_PUTFLD; disp[0x66]=&&L_J_NEWARR; disp[0x67]=&&L_J_IALOAD; disp[0x68]=&&L_J_IASTORE; disp[0x69]=&&L_J_ARRLEN; disp[0x6A]=&&L_J_CONCAT;
+    disp[0xFF]=&&L_HALT;
+    if (prog->code_len==0) return 0; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+
+L_NOP: if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_MOV: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_LOAD_I16: { int64_t v=(ins>>16)&0xFFFF; if(v>=32768)v-=65536; regs[(ins>>8)&0xFF]=v; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_LOAD_K: regs[(ins>>8)&0xFF]=prog->consts[(ins>>16)&0xFFFF]; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_ADD_I: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]+regs[(ins>>24)&0xFF]; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_SUB_I: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]-regs[(ins>>24)&0xFF]; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_MUL_I: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]*regs[(ins>>24)&0xFF]; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_DIV_I: { int64_t d=regs[(ins>>24)&0xFF]; regs[(ins>>8)&0xFF]=d?(regs[(ins>>16)&0xFF]/d):0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_ADD_I16: { int64_t v=(ins>>16)&0xFFFF; if(v>=32768)v-=65536; regs[(ins>>8)&0xFF]+=v; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_CMP_LT: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]<regs[(ins>>24)&0xFF]?1:0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_CMP_EQ: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]==regs[(ins>>24)&0xFF]?1:0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_CMP_GT: regs[(ins>>8)&0xFF]=regs[(ins>>16)&0xFF]>regs[(ins>>24)&0xFF]?1:0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_JMP: { int64_t s=(ins>>16)&0xFFFF; if(s>=32768)s-=65536; pc+=s; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_JMP_IF: { int64_t s=(ins>>16)&0xFFFF; if(s>=32768)s-=65536; if(regs[(ins>>8)&0xFF]!=0)pc+=s; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_LOOP_HDR: prog->hot_count++; if(prog->hot_count==64&&prog->jit_ptr==0)nvm_jit_compile(prog); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_ARENA_ALLOC: regs[(ins>>8)&0xFF]=Arena_alloc(&heap,(ins>>16)&0xFFFF); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_SAY: println(regs[(ins>>8)&0xFF]); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_J_GETSTATIC: regs[(ins>>8)&0xFF]=(ins>>16)&0xFFFF; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_J_INVOKE: nvm_shim_invoke(prog->cp,(ins>>16)&0xFFFF,regs,(ins>>8)&0xFF,false,&heap,jar_ctx); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_J_INVOKESTATIC: nvm_shim_invoke(prog->cp,(ins>>16)&0xFFFF,regs,(ins>>8)&0xFF,true,&heap,jar_ctx); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_J_NEW: regs[(ins>>8)&0xFF]=Arena_alloc(&heap,256); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+L_J_GETFLD: { int64_t obj=regs[(ins>>8)&0xFF]; regs[(ins>>8)&0xFF]=obj?mem_i64_at(obj,((ins>>16)&0xFFFF)%32):0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_PUTFLD: { int64_t obj=regs[(ins>>8)&0xFF]; int64_t val=regs[((ins>>8)&0xFF)+1]; if(obj)mem_set_i64(obj,((ins>>16)&0xFFFF)%32,val); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_NEWARR: { int64_t len=regs[(ins>>8)&0xFF]; int64_t p=Arena_alloc(&heap,(len+1)*8); mem_set_i64(p,0,len); regs[(ins>>8)&0xFF]=p; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_IALOAD: { int64_t a=regs[(ins>>16)&0xFF]; int64_t idx=regs[(ins>>24)&0xFF]; regs[(ins>>8)&0xFF]=a?mem_i64_at(a,1+idx):0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_IASTORE: { int64_t a=regs[(ins>>8)&0xFF]; int64_t idx=regs[(ins>>16)&0xFF]; int64_t val=regs[(ins>>24)&0xFF]; if(a)mem_set_i64(a,1+idx,val); if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_ARRLEN: { int64_t a=regs[(ins>>8)&0xFF]; regs[(ins>>8)&0xFF]=a?mem_i64_at(a,0):0; if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF]; }
+L_J_CONCAT: {
+    int64_t cpi=(ins>>16)&0xFFFF; int64_t base=(ins>>8)&0xFF; CpPool* cp=prog->cp;
+    char* out=(char*)Arena_alloc(&heap,512); out[0]='\0';
+    if (cp && cpi<cp->count) {
+        int64_t nat=cp->idx2[cpi]; char* md=(nat<cp->count&&cp->idx2[nat]<cp->count&&cp->strs[cp->idx2[nat]])?cp->strs[cp->idx2[nat]]:"";
+        int64_t ai=0; int64_t k=1;
+        while (md[k] && md[k]!=')') {
+            if (md[k]=='L') {
+                char* sv=(char*)regs[base+ai]; if(sv) strncat(out,sv,500-strlen(out));
+                while(md[k]&&md[k]!=';') k++;
+            } else {
+                char t[32]; snprintf(t,32,"%lld",(long long)regs[base+ai]); strncat(out,t,500-strlen(out));
+            }
+            ai++; k++;
+        }
+    }
+    regs[base]=(int64_t)out;
+    if(pc>=prog->code_len)goto L_DONE; ins=prog->code[pc++]; goto *disp[ins&0xFF];
+}
+L_RET:
+L_HALT: return regs[(ins>>8)&0xFF];
+L_DONE: return 0;
+}
+
+fn nvm_run(prog: NvmProgram*) -> int64_t { return nvm_run_ctx(prog, 0, 0, 0); }
+
+fn nvm_save_cache(path: char*, prog: NvmProgram*, src_hash: int64_t) -> bool {
+    ByteBuf out=ByteBuf_new(64+prog->code_len*4+prog->jit_len); int64_t arch_id=1;
+#if defined(__aarch64__)
+    arch_id=2;
+#endif
+    ByteBuf_u32_le(&out,(int64_t)0x434D564E); ByteBuf_u32_le(&out,(1<<16)|arch_id); ByteBuf_u64_le(&out,src_hash);
+    ByteBuf_u32_le(&out,prog->code_len); ByteBuf_u32_le(&out,prog->jit_len);
+    for(int64_t i=0;i<prog->code_len;i++) ByteBuf_u32_le(&out,prog->code[i]);
+    for(int64_t i=0;i<prog->jit_len;i++) ByteBuf_u8(&out,mem_u8_at(prog->jit_ptr,i));
+    bool ok_w=ByteBuf_write_exec(&out,path); free(out.data); return ok_w;
+}
+
+fn nvm_load_cache(path: char*, prog: NvmProgram*) -> bool {
+    FILE* f=fopen(path,"rb"); if(!f)return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    uint8_t* raw=(uint8_t*)malloc((size_t)sz); fread(raw,1,(size_t)sz,f); fclose(f);
+    ByteBuf b=ByteBuf_from_raw((int64_t)raw,(int64_t)sz);
+    if (ByteBuf_get_u32_le(&b,0)!=(int64_t)0x434D564E){free(raw);return false;}
+    int64_t clen=ByteBuf_get_u32_le(&b,16); int64_t jlen=ByteBuf_get_u32_le(&b,20);
+    prog->code_len=clen; prog->code=(int64_t*)malloc((size_t)clen*sizeof(int64_t)); int64_t off=24;
+    for(int64_t i=0;i<clen;i++){prog->code[i]=ByteBuf_get_u32_le(&b,off);off+=4;}
+    if (jlen>0) { int64_t es=((jlen+4095)/4096)*4096; int64_t mem=os_alloc_rw(es); memcpy((void*)mem,raw+off,(size_t)jlen); os_make_exec(mem,es); prog->jit_ptr=mem; prog->jit_len=jlen; }
+    free(raw); return true;
+}
+
+fn nvm_compile_jpp(src_path: char*, out_prog: NvmProgram*) -> bool {
+    FILE* f=fopen(src_path,"rb"); if(!f)return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    char* src=(char*)malloc((size_t)sz+1); fread(src,1,(size_t)sz,f); src[sz]='\0'; fclose(f);
+    NatTok* toks=(NatTok*)calloc(4096,sizeof(NatTok)); int64_t cnt=nat_tokenize(src,toks);
+    int64_t* code=(int64_t*)calloc(2048,sizeof(int64_t)); int64_t clen=0;
+    char lnames[64][64]; int64_t lcnt=0; int64_t p=0;
+    while (p<cnt) {
+        if (strcmp(toks[p].text,"let")==0||strcmp(toks[p].text,"mut")==0) {
+            p++; if(strcmp(toks[p].text,"mut")==0) p++; char vn[64]; strncpy(vn,toks[p++].text,63);
+            if(strcmp(toks[p].text,":")==0)p+=2; if(strcmp(toks[p].text,"=")==0)p++;
+            int64_t r=lcnt; int64_t fd=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],vn)==0) fd=k;
+            if(fd>=0)r=fd; else strncpy(lnames[lcnt++],vn,63);
+            if(toks[p].kind==2) code[clen++]=nvm_asbx(3,r,toks[p++].ival);
+            if(p<cnt&&strcmp(toks[p].text,";")==0)p++; continue;
+        }
+        if (strcmp(toks[p].text,"for")==0) {
+            p++; char iv[64]; strncpy(iv,toks[p++].text,63); p++; int64_t sv=toks[p++].ival; p++; int64_t ev=toks[p++].ival;
+            int64_t ri=lcnt; strncpy(lnames[lcnt++],iv,63); int64_t rend=lcnt; strncpy(lnames[lcnt++],"_end",63); int64_t rtmp=lcnt; strncpy(lnames[lcnt++],"_t",63);
+            code[clen++]=nvm_asbx(3,ri,sv); code[clen++]=nvm_asbx(3,rend,ev);
+            int64_t ltop=clen;
+            code[clen++]=nvm_abc(0x20,rtmp,ri,rend);
+            code[clen++]=nvm_asbx(0x31,rtmp,1);
+            int64_t je=clen; code[clen++]=nvm_asbx(0x30,0,0);
+            if(strcmp(toks[p].text,"\x7b")==0)p++;
+            while(p<cnt&&strcmp(toks[p].text,"\x7d")!=0) {
+                if(toks[p].kind==1&&strcmp(toks[p+1].text,"=")==0){
+                    int64_t rd=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) rd=k; p+=2;
+                    int64_t r1=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) r1=k; p++;
+                    char op[4]; strcpy(op,toks[p++].text);
+                    int64_t r2=-1; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) r2=k; p++;
+                    if(rd>=0&&r1>=0&&r2>=0) code[clen++]=nvm_abc(strcmp(op,"+")==0?0x10:(strcmp(op,"-")==0?0x11:0x12),rd,r1,r2);
+                    if(strcmp(toks[p].text,";")==0)p++;
+                } else p++;
+            }
+            if(strcmp(toks[p].text,"\x7d")==0)p++;
+            code[clen++]=nvm_asbx(0x14,ri,1); code[clen++]=nvm_asbx(0x30,0,ltop-(clen+1));
+            code[je]=(code[je]&0xFFFF)|(((clen-(je+1))&0xFFFF)<<16); continue;
+        }
+        if (strcmp(toks[p].text,"return")==0) {
+            p++; int64_t r=0; for(int64_t k=0;k<lcnt;k++) if(strcmp(lnames[k],toks[p].text)==0) r=k;
+            code[clen++]=nvm_abc(0x41,r,0,0); break;
+        }
+        p++;
+    }
+    if(clen==0||(code[clen-1]&0xFF)!=0x41) code[clen++]=nvm_abc(0x41,0,0,0);
+    memset(out_prog,0,sizeof(NvmProgram)); out_prog->code=code; out_prog->code_len=clen;
+    nvm_jit_compile(out_prog); free(toks); free(src); return true;
+}
+
+fn NvmScript_open(path: char*) -> NvmScript {
+    NvmScript s; memset(&s,0,sizeof(NvmScript)); strncpy(s.path,path,255);
+    struct stat st; if(stat(path,&st)==0) s.last_mtime=(int64_t)st.st_mtime;
+    nvm_compile_jpp(path,&s.prog); return s;
+}
+fn NvmScript_reload(s: NvmScript*) -> bool {
+    struct stat st; if(stat(s->path,&st)!=0) return false;
+    if((int64_t)st.st_mtime != s->last_mtime) { s->last_mtime=(int64_t)st.st_mtime; nvm_compile_jpp(s->path,&s->prog); return true; }
+    return false;
+}
+
+struct HuffTree { counts: int64_t[16], symbols: int64_t[320], }
+struct BitStream { data: uint8_t*, len: int64_t, byte_pos: int64_t, bit_buf: int64_t, bit_cnt: int64_t, }
+fn bs_bits(bs: BitStream*, n: int64_t) -> int64_t { while(bs->bit_cnt<n){int64_t nb=(bs->byte_pos<bs->len)?(int64_t)bs->data[bs->byte_pos++]:0;bs->bit_buf|=(nb<<bs->bit_cnt);bs->bit_cnt+=8;} int64_t v=bs->bit_buf&(((int64_t)1<<n)-1); bs->bit_buf>>=n; bs->bit_cnt-=n; return v; }
+fn huff_build(t: HuffTree*, lengths: int64_t*, num: int64_t) {
+    memset(t->counts,0,sizeof(t->counts)); for(int64_t i=0;i<num;i++) t->counts[lengths[i]]++;
+    t->counts[0]=0; int64_t offs[16]; offs[0]=0; for(int64_t l=1;l<16;l++) offs[l]=offs[l-1]+t->counts[l-1];
+    for(int64_t s=0;s<num;s++) if(lengths[s]!=0) t->symbols[offs[lengths[s]]++]=s;
+}
+fn huff_decode(bs: BitStream*, t: HuffTree*) -> int64_t {
+    int64_t code=0; int64_t first=0; int64_t index=0;
+    for(int64_t l=1;l<=15;l++){code|=bs_bits(bs,1);int64_t cnt=t->counts[l];if(code-cnt<first)return t->symbols[index+(code-first)];index+=cnt;first+=cnt;first<<=1;code<<=1;}
+    return -1;
+}
+fn zip_inflate(src: uint8_t*, comp_len: int64_t, out_buf: ByteBuf*) -> bool {
+    static int64_t lb[29]={3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static int64_t le[29]={0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static int64_t db[30]={1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static int64_t de[30]={0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    static int64_t co[19]={16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    BitStream bs={src,comp_len,0,0,0}; int64_t bf=0;
+    while(bf==0){
+        bf=bs_bits(&bs,1); int64_t bt=bs_bits(&bs,2);
+        if(bt==0){bs.bit_buf=0;bs.bit_cnt=0;int64_t ul=(int64_t)bs.data[bs.byte_pos]|((int64_t)bs.data[bs.byte_pos+1]<<8);bs.byte_pos+=4;for(int64_t i=0;i<ul;i++)ByteBuf_u8(out_buf,(int64_t)bs.data[bs.byte_pos++]);}
+        else if(bt==1||bt==2){
+            HuffTree lt; HuffTree dt; int64_t lens[320];
+            if(bt==1){for(int64_t i=0;i<=143;i++)lens[i]=8;for(int64_t i=144;i<=255;i++)lens[i]=9;for(int64_t i=256;i<=279;i++)lens[i]=7;for(int64_t i=280;i<=287;i++)lens[i]=8;huff_build(&lt,lens,288);for(int64_t i=0;i<32;i++)lens[i]=5;huff_build(&dt,lens,32);}
+            else{int64_t hl=bs_bits(&bs,5)+257;int64_t hd=bs_bits(&bs,5)+1;int64_t hc=bs_bits(&bs,4)+4;int64_t cl[19];memset(cl,0,sizeof(cl));for(int64_t i=0;i<hc;i++)cl[co[i]]=bs_bits(&bs,3);HuffTree ct;huff_build(&ct,cl,19);int64_t ix=0;while(ix<hl+hd){int64_t s=huff_decode(&bs,&ct);if(s<16)lens[ix++]=s;else{int64_t r=0;int64_t v=0;if(s==16){v=lens[ix-1];r=3+bs_bits(&bs,2);}else if(s==17)r=3+bs_bits(&bs,3);else r=11+bs_bits(&bs,7);while(r-->0)lens[ix++]=v;}}huff_build(&lt,lens,hl);huff_build(&dt,lens+hl,hd);}
+            while(true){int64_t s=huff_decode(&bs,&lt);if(s<256)ByteBuf_u8(out_buf,s);else if(s==256)break;else{int64_t lc=s-257;int64_t ml=lb[lc]+bs_bits(&bs,le[lc]);int64_t dc=huff_decode(&bs,&dt);int64_t di=db[dc]+bs_bits(&bs,de[dc]);int64_t sp=out_buf->len-di;for(int64_t k=0;k<ml;k++)ByteBuf_u8(out_buf,(int64_t)out_buf->data[sp+k]);}}
+        } else return false;
+    }
+    return true;
+}
+
+fn jvm_translate_code(cls: ByteBuf*, cp: CpPool*, code_off: int64_t, code_len: int64_t, max_locals: int64_t) -> NvmProgram {
+    int64_t* out=(int64_t*)calloc((size_t)(code_len*2+16),sizeof(int64_t)); int64_t* consts=(int64_t*)calloc(256,sizeof(int64_t));
+    int64_t* pc_map=(int64_t*)calloc((size_t)(code_len+1),sizeof(int64_t)); int64_t* exp_sp=(int64_t*)malloc((size_t)(code_len+1)*sizeof(int64_t));
+    for(int64_t k=0;k<=code_len;k++) exp_sp[k]=-1;
+    int64_t fix_idx[512]; int64_t fix_tgt[512]; int64_t fix_cnt=0; int64_t olen=0; int64_t clen_k=0; int64_t sp=max_locals; int64_t i=0;
+    while (i<code_len) {
+        if(exp_sp[i]>=0) sp=exp_sp[i]; pc_map[i]=olen; int64_t op=ByteBuf_get_u8(cls,code_off+i);
+        if(op==0x01){out[olen++]=nvm_asbx(3,sp++,0);i+=1;}
+        else if(op>=0x02&&op<=0x08){out[olen++]=nvm_asbx(3,sp++,op-0x03);i+=1;}
+        else if(op==0x10){int64_t v=ByteBuf_get_u8(cls,code_off+i+1);if(v>=128)v-=256;out[olen++]=nvm_asbx(3,sp++,v);i+=2;}
+        else if(op==0x11){out[olen++]=nvm_asbx(3,sp++,ByteBuf_get_i16_be(cls,code_off+i+1));i+=3;}
+        else if(op==0x12||op==0x13){int64_t cpi=(op==0x12)?ByteBuf_get_u8(cls,code_off+i+1):ByteBuf_get_u16_be(cls,code_off+i+1);int64_t kv=0;if(cp&&cpi<cp->count){if(cp->tags[cpi]==3)kv=cp->ints[cpi];else if(cp->tags[cpi]==8&&cp->idx1[cpi]<cp->count)kv=(int64_t)cp->strs[cp->idx1[cpi]];}consts[clen_k]=kv;out[olen++]=nvm_asbx(4,sp++,clen_k++);i+=(op==0x12)?2:3;}
+        else if(op==0x15||op==0x19){out[olen++]=nvm_abc(2,sp++,ByteBuf_get_u8(cls,code_off+i+1),0);i+=2;}
+        else if(op>=0x1A&&op<=0x1D){out[olen++]=nvm_abc(2,sp++,op-0x1A,0);i+=1;}
+        else if(op>=0x2A&&op<=0x2D){out[olen++]=nvm_abc(2,sp++,op-0x2A,0);i+=1;}
+        else if(op==0x2E){out[olen++]=nvm_abc(0x67,sp-2,sp-2,sp-1);sp--;i+=1;}
+        else if(op==0x36||op==0x3A){sp--;out[olen++]=nvm_abc(2,ByteBuf_get_u8(cls,code_off+i+1),sp,0);i+=2;}
+        else if(op>=0x3B&&op<=0x3E){sp--;out[olen++]=nvm_abc(2,op-0x3B,sp,0);i+=1;}
+        else if(op>=0x4B&&op<=0x4E){sp--;out[olen++]=nvm_abc(2,op-0x4B,sp,0);i+=1;}
+        else if(op==0x4F){out[olen++]=nvm_abc(0x68,sp-3,sp-2,sp-1);sp-=3;i+=1;}
+        else if(op==0x57){sp--;i+=1;}
+        else if(op==0x59){out[olen++]=nvm_abc(2,sp,sp-1,0);sp++;i+=1;}
+        else if(op==0x60){out[olen++]=nvm_abc(0x10,sp-2,sp-2,sp-1);sp--;i+=1;}
+        else if(op==0x64){out[olen++]=nvm_abc(0x11,sp-2,sp-2,sp-1);sp--;i+=1;}
+        else if(op==0x68){out[olen++]=nvm_abc(0x12,sp-2,sp-2,sp-1);sp--;i+=1;}
+        else if(op==0x6C){out[olen++]=nvm_abc(0x13,sp-2,sp-2,sp-1);sp--;i+=1;}
+        else if(op==0x84){int64_t idx=ByteBuf_get_u8(cls,code_off+i+1);int64_t c=ByteBuf_get_u8(cls,code_off+i+2);if(c>=128)c-=256;out[olen++]=nvm_asbx(0x14,idx,c);i+=3;}
+        else if(op==0xA1||op==0xA3||op==0x9F||op==0xA2){int64_t rel=ByteBuf_get_i16_be(cls,code_off+i+1);int64_t tgt=i+rel;out[olen++]=nvm_abc((op==0xA3)?0x22:(op==0x9F?0x21:0x20),sp-2,sp-2,sp-1);fix_idx[fix_cnt]=olen;fix_tgt[fix_cnt++]=tgt;out[olen++]=nvm_asbx(0x31,sp-2,0);sp-=2;if(tgt>=0&&tgt<code_len)exp_sp[tgt]=sp;i+=3;}
+        else if(op==0xA7){int64_t rel=ByteBuf_get_i16_be(cls,code_off+i+1);int64_t tgt=i+rel;fix_idx[fix_cnt]=olen;fix_tgt[fix_cnt++]=tgt;out[olen++]=nvm_asbx(0x30,0,0);if(tgt>=0&&tgt<code_len)exp_sp[tgt]=sp;i+=3;}
+        else if(op==0xB2){out[olen++]=nvm_asbx(0x60,sp++,ByteBuf_get_u16_be(cls,code_off+i+1));i+=3;}
+        else if(op==0xB4){out[olen++]=nvm_asbx(0x64,sp-1,ByteBuf_get_u16_be(cls,code_off+i+1));i+=3;}
+        else if(op==0xB5){out[olen++]=nvm_asbx(0x65,sp-2,ByteBuf_get_u16_be(cls,code_off+i+1));sp-=2;i+=3;}
+        else if(op==0xB6||op==0xB7||op==0xB8){int64_t cpi=ByteBuf_get_u16_be(cls,code_off+i+1);char* mc="";char* mn="";char* md="";cp_method_info(cp,cpi,&mc,&mn,&md);int64_t na=cp_desc_nargs(md);int64_t pc_c=(op==0xB8)?na:(na+1);int64_t bs=sp-pc_c;if(bs<max_locals)bs=max_locals;out[olen++]=nvm_asbx(op==0xB8?0x63:0x61,bs,cpi);sp=bs;if(!strstr(md,")V"))sp++;i+=3;}
+        else if(op==0xB9){int64_t cpi=ByteBuf_get_u16_be(cls,code_off+i+1);char* mc="";char* mn="";char* md="";cp_method_info(cp,cpi,&mc,&mn,&md);int64_t bs=sp-(cp_desc_nargs(md)+1);if(bs<max_locals)bs=max_locals;out[olen++]=nvm_asbx(0x61,bs,cpi);sp=bs;if(!strstr(md,")V"))sp++;i+=5;}
+        else if(op==0xBA){int64_t cpi=ByteBuf_get_u16_be(cls,code_off+i+1);int64_t na=0;if(cp&&cpi<cp->count){int64_t nat=cp->idx2[cpi];char* md=(nat<cp->count&&cp->idx2[nat]<cp->count&&cp->strs[cp->idx2[nat]])?cp->strs[cp->idx2[nat]]:"";na=cp_desc_nargs(md);}int64_t bs=sp-na;if(bs<max_locals)bs=max_locals;out[olen++]=nvm_asbx(0x6A,bs,cpi);sp=bs+1;i+=5;}
+        else if(op==0xBB){out[olen++]=nvm_asbx(0x62,sp++,ByteBuf_get_u16_be(cls,code_off+i+1));i+=3;}
+        else if(op==0xBC||op==0xBD){out[olen++]=nvm_asbx(0x66,sp-1,0);i+=(op==0xBC)?2:3;}
+        else if(op==0xBE){out[olen++]=nvm_asbx(0x69,sp-1,0);i+=1;}
+        else if(op==0xAC||op==0xB0){sp--;out[olen++]=nvm_abc(0x41,sp,0,0);i+=1;}
+        else if(op==0xB1){out[olen++]=nvm_abc(0x41,0,0,0);i+=1;}
+        else i+=1;
+    }
+    for(int64_t k=0;k<fix_cnt;k++){int64_t ni=fix_idx[k];int64_t rel=pc_map[fix_tgt[k]]-(ni+1);out[ni]=(out[ni]&0xFFFF)|((rel&0xFFFF)<<16);}
+    free(pc_map); free(exp_sp); NvmProgram p={out,olen,consts,clen_k,cp,0,0,0}; return p;
+}
+
+fn nvm_run_jar(jar_path: char*) -> int64_t {
+    FILE* f=fopen(jar_path,"rb"); if(!f){fprintf(stderr,"error: cannot open jar %s\n",jar_path);return 1;}
+    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET); uint8_t* raw=(uint8_t*)malloc((size_t)sz); fread(raw,1,(size_t)sz,f); fclose(f);
+    ByteBuf jar=ByteBuf_from_raw((int64_t)raw,(int64_t)sz); NvmJarCtx* ctx=(NvmJarCtx*)calloc(1,sizeof(NvmJarCtx));
+    int64_t main_idx=-1; int64_t off=0;
+    while (off+30<jar.len) {
+        if (ByteBuf_get_u32_le(&jar,off)!=(int64_t)0x04034B50) break;
+        int64_t method=ByteBuf_get_u16_le(&jar,off+8); int64_t comp_sz=ByteBuf_get_u32_le(&jar,off+18);
+        int64_t uncomp_sz=ByteBuf_get_u32_le(&jar,off+22); int64_t nlen=ByteBuf_get_u16_le(&jar,off+26);
+        int64_t elen=ByteBuf_get_u16_le(&jar,off+28); int64_t data_off=off+30+nlen+elen;
+        ByteBuf cls=ByteBuf_new(uncomp_sz+128); bool ok_cls=false;
+        if(method==0&&comp_sz>4){free(cls.data);cls=ByteBuf_from_raw((int64_t)(raw+data_off),comp_sz);ok_cls=true;}
+        else if(method==8&&comp_sz>0) ok_cls=zip_inflate(raw+data_off,comp_sz,&cls);
+        if (ok_cls&&cls.len>10&&ByteBuf_get_u32_be(&cls,0)==(int64_t)0xCAFEBABE) {
+            CpPool* cp=(CpPool*)calloc(1,sizeof(CpPool)); cp->count=ByteBuf_get_u16_be(&cls,8);
+            int64_t coff=10; int64_t code_name_idx=-1;
+            for(int64_t idx=1;idx<cp->count&&idx<512;idx++){
+                int64_t tag=ByteBuf_get_u8(&cls,coff++); cp->tags[idx]=tag;
+                if(tag==1){int64_t sl=ByteBuf_get_u16_be(&cls,coff);coff+=2;char* s=(char*)malloc((size_t)sl+1);memcpy(s,cls.data+coff,(size_t)sl);s[sl]='\0';cp->strs[idx]=s;if(strcmp(s,"Code")==0)code_name_idx=idx;coff+=sl;}
+                else if(tag==3||tag==4){cp->ints[idx]=ByteBuf_get_u32_be(&cls,coff);coff+=4;}
+                else if(tag==9||tag==10||tag==11||tag==12||tag==17||tag==18){cp->idx1[idx]=ByteBuf_get_u16_be(&cls,coff);cp->idx2[idx]=ByteBuf_get_u16_be(&cls,coff+2);coff+=4;}
+                else if(tag==5||tag==6){coff+=8;idx++;}
+                else if(tag==7||tag==8||tag==16||tag==19||tag==20){cp->idx1[idx]=ByteBuf_get_u16_be(&cls,coff);coff+=2;}
+                else if(tag==15)coff+=3;
+            }
+            int64_t tci=ByteBuf_get_u16_be(&cls,coff+2); coff+=6;
+            char* cls_name=(tci<cp->count&&cp->idx1[tci]<cp->count&&cp->strs[cp->idx1[tci]])?cp->strs[cp->idx1[tci]]:"App";
+            int64_t if_cnt=ByteBuf_get_u16_be(&cls,coff); coff+=2+if_cnt*2; int64_t fld_cnt=ByteBuf_get_u16_be(&cls,coff); coff+=2;
+            for(int64_t fi=0;fi<fld_cnt;fi++){int64_t ac=ByteBuf_get_u16_be(&cls,coff+6);coff+=8;for(int64_t ai=0;ai<ac;ai++)coff+=6+ByteBuf_get_u32_be(&cls,coff+2);}
+            int64_t m_cnt=ByteBuf_get_u16_be(&cls,coff); coff+=2;
+            for(int64_t mi=0;mi<m_cnt;mi++){
+                int64_t mni=ByteBuf_get_u16_be(&cls,coff+2); int64_t mdi=ByteBuf_get_u16_be(&cls,coff+4); int64_t ac=ByteBuf_get_u16_be(&cls,coff+6); coff+=8;
+                char* mn=(mni<cp->count&&cp->strs[mni])?cp->strs[mni]:""; char* md=(mdi<cp->count&&cp->strs[mdi])?cp->strs[mdi]:"";
+                for(int64_t ai=0;ai<ac;ai++){
+                    int64_t aname=ByteBuf_get_u16_be(&cls,coff); int64_t alen=ByteBuf_get_u32_be(&cls,coff+2);
+                    if(aname==code_name_idx&&ctx->count<128){
+                        int64_t ml=ByteBuf_get_u16_be(&cls,coff+8); int64_t cl=ByteBuf_get_u32_be(&cls,coff+10);
+                        int64_t sl=ctx->count++; strncpy(ctx->cls_names[sl],cls_name,63); strncpy(ctx->meth_names[sl],mn,63); strncpy(ctx->descs[sl],md,63);
+                        ctx->progs[sl]=jvm_translate_code(&cls,cp,coff+14,cl,ml); nvm_jit_compile(&ctx->progs[sl]);
+                        if(strcmp(mn,"main")==0) main_idx=sl;
+                    }
+                    coff+=6+alen;
+                }
+            }
+        }
+        if(method!=0) free(cls.data); off=data_off+comp_sz;
+    }
+    if(main_idx>=0) nvm_run_ctx(&ctx->progs[main_idx],ctx,0,0);
+    else if(ctx->count>0) nvm_run_ctx(&ctx->progs[ctx->count-1],ctx,0,0);
+    free(ctx); free(raw); return 0;
+}

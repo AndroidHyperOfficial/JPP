@@ -1,0 +1,24 @@
+fn fib(n: int) -> int {
+    let mut a = 0;
+    let mut b = 1;
+    let mut i = 0;
+    while i < n {
+        let t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn main() {
+    say "=== Direct Native Compiler (Zero Clang) ==="
+    let mut s = 0;
+    for i in 1..101 {
+        s = s + i;
+    }
+    say s
+    say fib(10)
+    let ptr = arena_alloc(64);
+    say ptr
+}
