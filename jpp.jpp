@@ -1,6 +1,7 @@
 // Java++ 2.0 Self-Hosted Compiler & Toolchain (jpp.jpp)
 import jpp_std;
 import jpp_native_backend;
+import jpp_arm32;
 import nativevm;
 import jpp_cross;
 #include <termios.h>
@@ -367,9 +368,9 @@ impl CompilerState {
 
                         Lexer mlx;
                         Lexer_init(&mlx, mbuf);
-                        Token* mtoks = (Token*)calloc(32768, sizeof(Token));
+                        Token* mtoks = (Token*)calloc(65536, sizeof(Token));
                         int mcnt = 0;
-                        while (mcnt < 32767) {
+                        while (mcnt < 65535) {
                             mtoks[mcnt] = Lexer_next(&mlx);
                             if (mtoks[mcnt].kind == TK_EOF) break;
                             mcnt++;
@@ -990,7 +991,7 @@ fn main(argc: int, argv: char**) -> int {
             else if (argv[i][0] != '-') snprintf(out_p, sizeof(out_p), "%s", argv[i]);
         }
         if (native_compile_file(argv[2], out_p, arch)) {
-            printf("built native ELF64 (zero Clang): %s\n", out_p);
+            printf("built native ELF (zero Clang): %s\n", out_p);
             return 0;
         }
         return 1;

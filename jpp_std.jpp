@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <dirent.h>
 
 // ==========================================
 // 1. Strings & Interpolation
@@ -228,7 +229,7 @@ fn file_read(path: char*) -> Result {
 }
 
 fn file_write(path: char*, content: char*) -> bool {
-    FILE* f = fopen(path, "wb");
+    unlink(path); FILE* f = fopen(path, "wb");
     if (!f) return false;
     fwrite(content, 1, strlen(content), f);
     fclose(f);
@@ -387,7 +388,7 @@ impl Channel {
 // 6. Native Memory, Arena Bump Allocator & ByteBuf
 // ==========================================
 fn os_alloc_rw(size: int64_t) -> int64_t {
-    return (int64_t)mmap(0, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (int64_t)(uintptr_t)mmap(0, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 }
 
 fn os_make_exec(ptr: int64_t, size: int64_t) -> int64_t {
@@ -529,7 +530,7 @@ impl ByteBuf {
     }
 
     fn write_exec(self, path: char*) -> bool {
-        FILE* f = fopen(path, "wb");
+        unlink(path); FILE* f = fopen(path, "wb");
         if (!f) return false;
         fwrite(self.data, 1, (size_t)self.len, f);
         fclose(f);

@@ -1,0 +1,40 @@
+fn parse_i(s: int) -> int {
+    let mut i = 0; let mut v = 0;
+    while mem_get8(s, i) >= 48 && mem_get8(s, i) <= 57 {
+        v = v * 10 + (mem_get8(s, i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+fn fib(n: int) -> int {
+    if n <= 1 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() -> int {
+    let mut base = 1;
+    let a1 = sys_argv(1);
+    if a1 != 0 && mem_get8(a1, 0) == 47 && mem_get8(a1, 1) == 100 && mem_get8(a1, 5) == 47 { base = 2; }
+    let iters = parse_i(sys_argv(base));
+    let fn_n  = parse_i(sys_argv(base + 1));
+    let allocs = parse_i(sys_argv(base + 2));
+
+    let mut x = 12345;
+    let mut i = 1;
+    while i <= iters {
+        x = (x * 1664525 + 1013904223) ^ i;
+        i = i + 1;
+    }
+    let f = fib(fn_n);
+    let mut csum = 0;
+    let mut k = 0;
+    while k < allocs {
+        let p = arena_alloc(32);
+        mem_put8(p, 0, k & 255);
+        csum = csum + mem_get8(p, 0);
+        k = k + 1;
+    }
+    say x
+    say f
+    say csum
+    return 0;
+}

@@ -1,0 +1,22 @@
+// License: Open Software Enforcement License (OSE-1.0)
+// Java++ Plugin (.jpr) replicating extra java.lang methods with zero JVM/GC
+
+@jpr java/lang/Math.clamp
+clamp(arg0, arg1, arg2)
+@end
+
+@jpr java/lang/Integer.signum
+signum(arg0)
+@end
+
+@jpr java/lang/Integer.parseInt
+parse_int(arg0)
+@end
+
+@jpr java/lang/System.currentTimeMillis
+now_ms()
+@end
+
+@jpr java/lang/Math.square
+mul(arg0, arg0)
+@end

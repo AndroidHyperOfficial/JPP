@@ -118,7 +118,7 @@ struct NatComp {
     str_patch_off: int64_t[1024], str_patch_end: int64_t[1024], str_ro_off: int64_t[1024], str_cnt: int64_t,
     fn_names: char[256][64], fn_offs: int64_t[256], fn_cnt: int64_t,
     call_patch_off: int64_t[4096], call_target_fn: char[4096][64], call_cnt: int64_t,
-    loc_names: char[64][64], loc_is_str: int64_t[64], loc_cnt: int64_t,
+    loc_names: char[256][64], loc_is_str: int64_t[256], loc_cnt: int64_t,
     ret_patches: int64_t[64], ret_cnt: int64_t, defer_pos: int64_t[16], defer_cnt: int64_t,
     win_iat_off: int64_t[128], win_iat_slot: int64_t[128], win_iat_cnt: int64_t,
     print_i64_off: int64_t, print_str_off: int64_t,
@@ -553,9 +553,15 @@ fn nc_emit_fn_epilogue(nc: NatComp*) {
     else { x64_add_r_imm32(&nc->code,4,512); x64_pop(&nc->code,13); x64_pop(&nc->code,3); x64_pop(&nc->code,5); x64_ret(&nc->code); }
 }
 
+bool native_compile_arm32(char* src_path, char* out_path);
 fn native_compile_ex(src_path: char*, out_path: char*, arch: char*, is_win64: bool, out_code: ByteBuf*, out_iat_off: int64_t*, out_iat_slot: int64_t*, out_iat_cnt: int64_t*) -> bool {
     FILE* f=fopen(src_path,"rb"); if (!f) return false; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
     char* src=(char*)malloc((size_t)sz+1); fread(src,1,(size_t)sz,f); src[sz]='\0'; fclose(f);
+    bool is_arm32=(!is_win64&&(strcmp(arch,"armv7")==0||strcmp(arch,"arm")==0||strcmp(arch,"armv7l")==0||strcmp(arch,"armv8l")==0));
+#if defined(__arm__)
+    if(!is_win64&&strcmp(arch,"native")==0)is_arm32=true;
+#endif
+    if(is_arm32)return native_compile_arm32(src_path,out_path);
     bool is_arm=(!is_win64 && (strcmp(arch,"arm64")==0||strcmp(arch,"aarch64")==0));
 #if defined(__aarch64__)
     if (!is_win64 && strcmp(arch,"native")==0) is_arm=true;
@@ -627,3 +633,4 @@ fn native_compile_file(src_path: char*, out_path: char*, arch: char*) -> bool {
     ByteBuf d; int64_t a[1]; int64_t b[1]; int64_t c=0;
     return native_compile_ex(src_path,out_path,arch,false,&d,a,b,&c);
 }
+
