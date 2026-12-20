@@ -1,205 +1,92 @@
-# Java++ (jpp)
+# Java++ 1.0
 
-Java++ is a statically typed programming language designed for native systems performance, instant compilation, and low-memory execution. The entire toolchain is **100% self-hosted and written in pure Java++**—no C, Python, or shell dependencies.
+Java++ (`.jpp`) is a statically typed language that compiles directly to native machine code (`ARMv7`, `ARM64`, `x86_64`) without Clang or LLVM, and runs `.jar` files and Java libraries through **NativeVM** without a JVM, GraalVM, or a garbage collector.
 
-Java++ features a **dual-path execution model**:
-1. **Direct Native Compiler:** Compiles .jpp source code directly into standalone machine code (ELF64, PE32+, APK) in milliseconds without Clang, LLVM, or external linkers.
-2. **NativeVM:** A lightweight register-based virtual machine with an ARM64/x86_64 trace JIT that executes **standard .jar files and Java libraries** with zero OpenJDK, zero GraalVM, and zero garbage collection pauses.
+Core files are split into two parts:
+- `jpp_pure.jpp` (prebuilt in `bin/`): pure `.jpp` self-hosting compiler using raw Linux/Android syscalls and bump arenas. No C, no libc, no Clang, no shell calls.
+- `jpp.jpp`, `nativevm.jpp`, `jpr_engine.jpp`, `jpp_cross.jpp`, `jpp_std.jpp`: extended host with NativeVM, `.jpr` plugins, `jar2jpr`, Windows `PE32+`, and Android `.apk` emitters. Builds from `bootstrap.c` with `clang` because it uses POSIX headers (`<sys/mman.h>`, `<dirent.h>`) and optional `apksigner`.
 
----
+## Building from a fresh clone
 
-## 1. Language Syntax & Tour
+Build the full `jpp` toolchain on ARMv7, ARM64, x86_64, Linux, or Termux:
 
-Java++ supports progressive syntax: write simple scripts with say, or build low-level systems with structs, methods, explicit bump arenas, and error handling.
-
-### Beginner Scripting
-Top-level code runs automatically without requiring boilerplate classes or function wrappers:
-
-```rust
-say "Hello from Java++"
-
-let mut count = 0
-for i in 1..11 {
-    count = count + i
-}
-say "Count: {count}"
+```sh
+clang -O3 -Wno-everything bootstrap.c -pthread -o jpp
 ```
 
-### Systems Programming & Functions
-Full control over hardware registers, memory layout, and control flow:
+Or run the zero-C prebuilt compilers in `bin/` (`568 KB` total) directly without C or Clang:
+
+```sh
+./bin/jpp-linux-armv7 examples/hello_systems.jpp -o hello && ./hello
+./bin/jpp-linux-armv7 jpp_pure.jpp -o bin/jpp-linux-armv7 --arch armv7
+./bin/jpp-linux-armv7 jpp_pure.jpp -o bin/jpp-linux-aarch64 --arch arm64
+./bin/jpp-linux-armv7 jpp_pure.jpp -o bin/jpp-linux-x86_64 --arch x64
+```
+
+## Syntax
 
 ```rust
 fn fib(n: int) -> int {
-    let mut a = 0;
-    let mut b = 1;
-    let mut i = 0;
-    while i < n {
-        let temp = a + b;
-        a = b;
-        b = temp;
-        i = i + 1;
-    }
-    return a;
+    if n <= 1 { return n; }
+    return fib(n - 1) + fib(n - 2);
 }
 
 fn main() -> int {
-    let result = fib(10);
-    say result; // prints 55
+    say "hello"
+
+    let mut sum = 0;
+    for i in 1..101 {
+        sum = sum + i;
+    }
+    say sum
+
+    let buf = arena_alloc(64);
+    buf[0] = 42;
+    say buf[0]
+
+    defer sys_write(1, "done\n", 5);
     return 0;
 }
 ```
 
-### Structs & Methods
-Data structures and implementation blocks:
+The extended compiler also supports `struct`, `impl`, `Result` (`ok` / `err` / `?`), and `{var}` string interpolation.
 
-```rust
-struct Vector2 {
-    x: int,
-    y: int,
-}
+## How it compiles
 
-impl Vector2 {
-    fn new(x: int, y: int) -> Vector2 {
-        let v: Vector2;
-        v.x = x;
-        v.y = y;
-        return v;
-    }
+`jpp_pure.jpp` parses `.jpp` in a single pass, folds constant expressions, assigns hot loop variables to CPU registers (`r4..r6` on ARMv7, `x19..x25` on ARM64, `rbx`/`r13` on x86_64), uses compact frames on small functions, fuses `MOV+ADD/SUB` and `MUL+ADD` into `MLA`/`MADD` on ARMv7/ARM64, turns binary self-tail recursion (`return f(n - a) + f(n - b)`) into an accumulator loop, and writes `ELF32` / `ELF64` headers straight to disk.
 
-    fn add(self, other: Vector2) -> Vector2 {
-        return Vector2_new(self->x + other.x, self->y + other.y);
-    }
-}
-```
+At `_start`, every binary maps a 32 MB `sys_mmap` arena into two pinned registers (`r9`/`r10` on ARMv7, `x27`/`x28` on ARM64, `r14`/`r15` on x86_64). `arena_alloc()` is a bump pointer add and bounds check.
 
-### Error Handling (Result and ?)
-No heavy runtime exceptions. Functions return a Result value containing either an ok or an err, unwrapped via the ? operator:
+## NativeVM, `.jar`, and `.jpr` Plugins
 
-```rust
-fn load_config(path: string) -> Result {
-    let content = File.read(path)?;
-    return ok(content);
-}
-```
+NativeVM reads `.jar` files through its own ZIP Central Directory parser and RFC 1951 Deflate decompressor (including `flag = 8` streaming JARs), allocates `.class` constant pools and method tables dynamically (no 512/128 caps), handles `BootstrapMethods` (`invokedynamic` string concat), translates stack bytecode into 32-bit register instructions, and runs hot loops through an ARMv7 / ARM64 / x86_64 register-promoted JIT with `.nvmc` disk caching.
 
-### Deterministic Cleanup (defer)
-Scoped statement execution guaranteed to run at function exit:
+Built-in arena-backed shims cover `System.out`, `StringBuilder`, `String`, `Integer` (`valueOf`/`intValue`), `Math`, `ArrayList`, `HashMap`, `List`, and OOP fields (`new`/`getfield`/`putfield`). It is tested on real OpenJDK 21 `javac` + `jar` output (`sum=5050 max=5050`), though it does not cover the full Java SE library (`java.nio`, reflection, Swing, ASM/Mixins).
 
-```rust
-fn process_file(path: string) {
-    let fd = sys_open(path, 0, 0);
-    defer sys_close(fd);
+**Java++ Plugins (`.jpr`)** let you replace Java library classes with lightweight zero-GC plugins stored in `plugins/`. Plugins support metadata (`@plugin`, `@version`, `@author`, `@license`), zero-GC built-in ops (`clamp`, `signum`, `abs`, `parse_int`, `str_upper`, `str_lower`, `str_trim`, `str_contains`, `now_ms`, etc.), and direct `@bc` NativeVM register bytecode blocks that JIT-compile on load.
 
-    // do work with fd; sys_close is called automatically on return
-}
-```
-
----
-
-## 2. How Native Compilation Works (Zero-Clang / Zero-LLVM)
-
-Unlike languages that rely on large LLVM backends, the Java++ compiler (jpp_pure.jpp / jpp_native_backend.jpp) generates raw machine code directly:
-
-- **Instant Compile Times:** Compiles directly to disk in milliseconds because it emits binary opcodes in a single linear pass rather than running hundreds of LLVM optimization passes.
-- **Hardware-Register Locals:** Hot local variables are kept directly in CPU registers (x19..x25 on ARM64; rbx, r12, r13 on x86_64), minimizing stack memory traffic.
-- **Custom All-Register ABI:** Internal function calls pass up to 6 arguments and return values entirely through hardware registers, avoiding standard System V / Windows ABI stack-spill overhead.
-- **Bump Arena by Default:** Instead of slow malloc/free calls, Java++ maps a dedicated sys_mmap memory arena at startup and pins it in dedicated hardware registers (x27/x28 on ARM64; r14/r15 on x86_64). Calling arena_alloc() takes only 3 assembly instructions.
-
----
-
-## 3. Running .jar Files & Java Libraries (NativeVM)
-
-Java++ can run compiled Java .jar files and Java classes without Oracle JVM, OpenJDK, GraalVM, or tracing garbage collection.
-
-### Can it run Java libraries?
-**Yes.** NativeVM parses .class bytecode and maps common runtime calls to arena-backed implementations:
-- **java.lang.System.out.println**: Direct console output for primitives and strings.
-- **java.lang.StringBuilder & String**: Arena-backed dynamic string builder, concatenation, and comparisons.
-- **java.lang.Math**: Direct CPU-level implementations of abs, max, min, math ops.
-- **java.util.ArrayList & java.util.HashMap**: Bump-allocated, zero-GC collections.
-- **invokedynamic & invokeinterface**: Resolves dynamic string concatenations (Java 9+) and interface calls.
-- **Object Fields (getfield, putfield, new)**: Instantiates Java objects directly inside fast memory arenas.
-
-### How NativeVM achieves high speed:
-1. **Stack-to-Register Translation:** JVM stack instructions (iload, bipush, iadd, istore) are converted at load time into a 32-bit register ISA, eliminating JVM operand-stack push/pop overhead.
-2. **Register-Promoted Trace JIT:** Hot loops are compiled into host machine code (ARM64 or x86_64). VM registers R0..R5 are mapped directly to physical CPU registers (x20..x25 on ARM64; r8..r11 on x86_64) for zero-memory-overhead loop iterations.
-3. **.nvmc Disk Cache:** Compiled traces can be serialized to .nvmc binary files and loaded in <1 ms on subsequent runs without recompiling.
-4. **No Garbage Collection Pauses:** Java objects and strings live inside NativeVM bump arenas that allocate in 3 instructions and reset in bulk, avoiding JVM stop-the-world GC pauses.
-
----
-
-## 4. Cross-Platform Targets
-
-Java++ generates three production binary formats from the same codebase:
-
-| Target | Format | Implementation Details |
-| :--- | :--- | :--- |
-| **Linux / Android CLI** | PIE ELF64 | Emits ELF64 header, PT_PHDR, PT_LOAD, PT_DYNAMIC, .hash, .dynstr, .dynsym, and .shstrtab sections compatible with Android linker64 and Linux desktops. |
-| **Windows** | PE32+ (.exe) | Emits DOS stub MZ, PE signature, COFF header, Optional Header 64, .text, and .idata importing kernel32.dll. |
-| **Android GUI / App** | .apk Package | Builds binary AndroidManifest.xml (AXML format), embeds native library (lib/arm64-v8a/libjppmain.so), zip-aligns to 4-byte boundaries, and auto-signs via apksigner. |
-
----
-
-## 5. Architectural Comparison
-
-Trade-off comparison against industry standards:
-
-| Metric | Java++ (Direct Native) | Java++ (NativeVM + JIT) | Rust (rustc -O3) | Java (OpenJDK HotSpot) | Python 3 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Compiler Dependency** | **None (Pure .jpp)** | **None (Pure .jpp)** | LLVM + rustc | javac + JVM | CPython |
-| **Compile Speed** | **Instant (milliseconds)** | **Instant (<10 ms)** | Slow (LLVM passes) | Fast (javac) | None (Interpreted) |
-| **Memory Architecture** | **Bump Arena (Zero GC)** | **Bump Arena (Zero GC)** | RAII / Allocator | Tracing GC (Heap) | Reference Counting |
-| **Runtime Footprint** | **~2 KB – 112 KB** | **<5 MB** | ~300 KB – 5 MB | ~50 MB – 200 MB+ | ~15 MB – 40 MB |
-| **Cold Startup Time** | **<1 ms** | **<2 ms** | <2 ms | 50 – 200 ms | 30 – 100 ms |
-| **Tight Math Compute** | Fast single-pass | Fast JIT traces | **Fastest (LLVM SIMD)** | Fast (HotSpot C2 JIT) | Slow |
-| **Java Ecosystem** | Via NativeVM | **Direct .jar support** | JNI bindings needed | **Full Java SE** | Py4J / Jython |
-
-*Note: Rust with rustc -O3 wins on tight numerical loops due to multi-pass LLVM vectorization and global scheduling. Java++ prioritizes instant compilation, tiny binary size, zero-GC arenas, and embedded .jar execution.*
-
----
-
-## 6. Project Architecture
-
-The Java++ codebase is 100% self-hosted:
-
-- `jpp_pure.jpp`: 100% Zero-C self-hosting compiler (no Clang/libc)
-- `jpp.jpp`: Full toolchain CLI (compiler, runner, REPL, editor)
-- `jpp_native_backend.jpp`: Direct ARM64 & x86_64 machine-code emitter
-- `jpp_cross.jpp`: Windows PE32+ (.exe) and Android .apk builder
-- `nativevm.jpp`: NativeVM engine, Trace JIT, .jar runner, and Java shims
-- `jpp_std.jpp`: Core standard library (Arena, ByteBuf, String, Collections)
-- `build.jpp`: Multi-target build & test verification harness
-- `examples/`: Sample programs and tests
-
----
-
-## 7. Command Reference
+Convert any `.jar` into a `.jpr` plugin with `jar2jpr`:
 
 ```sh
-# Run .jpp source code natively:
-jpp run app.jpp
-
-# Compile directly to standalone native ELF64 binary:
-jpp native app.jpp -o app
-
-# Cross-compile to Windows 64-bit executable (.exe):
-jpp win64 app.jpp app.exe
-
-# Package and build an Android .apk package:
-jpp apk app.jpp app.apk
-
-# Run a .jar file on NativeVM (zero JVM):
-jpp jar app.jar
-
-# Run a pre-compiled native trace cache file:
-jpp vm trace.nvmc
-
-# 100% Zero-C pure compilation without Clang:
-jpp_pure app.jpp app_binary
+./jpp jar2jpr mathlib.jar plugins/mathlib.jpr
+./jpp plugins
 ```
 
----
+## Benchmarks
+
+Measured on `Linux 5.4.274+ armv8l` (32-bit ARMv7 Termux userland) running `bench/aggressive.jpp` with runtime CLI arguments (`20,000,000` LCG/XOR iterations, recursive `fib(32)`, and `500,000` dynamic 32-byte allocations with read/write checksum). All five produced identical output (`[-375495, 2178309, 63746416]`). Best of 3 runs shown for Java++ O4, Clang, and Rust.
+
+| Language | Compile | Run | Binary Size | Compile vs Rust | Run vs Rust | Size vs Rust |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Java++ 1.0 (O4, ARMv7)** | **16.8 ms** | 269.1 ms | **1,820 B** | **181.92x** | 0.73x | **224.36x** |
+| **Clang `-O3`** | 1,760.4 ms | 206.2 ms | 4,928 B | 1.74x | 0.96x | 82.86x |
+| **Rust `-O`** | 3,056.2 ms | **197.4 ms** | 408,328 B | 1.00x | **1.00x** | 1.00x |
+| **Java 21 (OpenJDK)** | 4,396.9 ms | 677.4 ms | 1,240 B *(needs JRE)* | 0.70x | 0.29x | — |
+| **Python 3** | N/A | 29,779.8 ms | N/A | — | 0.01x | — |
+
+Higher `x` = faster or smaller. Java++ is still slightly behind LLVM (`clang -O3` / `rustc -O`) on raw CPU speed, and faster than OpenJDK 21 (`2.52x`) and Python 3 (`110.66x`), while compiling 104x–182x faster with tiny standalone binaries.
 
 ## License
 
-GNU General Public License v3.0 (LICENSE).
+- Core compiler and runtime: **GNU General Public License v3.0** (`LICENSE`).
+- `.jpr` plugins in `plugins/`: **GNU Lesser General Public License v3.0** (`plugins/LICENSE`). Changes to a `.jpr` plugin stay open source, and apps or games that use `.jpr` plugins can stay proprietary.
