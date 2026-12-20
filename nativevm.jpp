@@ -136,75 +136,11 @@ fn cp_desc_nargs(desc: char*) -> int64_t {
 fn nvm_run_ctx(prog: NvmProgram*, jar_ctx: NvmJarCtx*, init_args: int64_t*, nargs: int64_t) -> int64_t;
 
 
-// --- Java++ Plugins (.jpr) Dynamic Registry (OSE-1.0 compatible) ---
-struct JprEntry { key: char*, op: char*, }
-struct JprTable { items: JprEntry*, count: int64_t, cap: int64_t, loaded: bool, }
-static JprTable g_jpr = { 0, 0, 0, false };
-
-fn jpr_register(key: char*, op: char*) {
-    if (g_jpr.count >= g_jpr.cap) {
-        g_jpr.cap = g_jpr.cap ? g_jpr.cap * 2 : 32;
-        g_jpr.items = (JprEntry*)realloc(g_jpr.items, (size_t)g_jpr.cap * sizeof(JprEntry));
-    }
-    g_jpr.items[g_jpr.count].key = strdup(key);
-    g_jpr.items[g_jpr.count].op = strdup(op);
-    g_jpr.count++;
-}
-
-fn jpr_load_file(path: char*) -> int64_t {
-    FILE* f = fopen(path, "rb"); if (!f) return 0;
-    char line[512]; char cur_key[256] = {0}; int64_t loaded = 0;
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        char* p = line; while (*p == 32 || *p == 9) p++;
-        if (p[0] == 0 || (p[0] == 47 && p[1] == 47)) continue;
-        if (strncmp(p, "@jpr ", 5) == 0) {
-            snprintf(cur_key, sizeof(cur_key), "%s", p + 5);
-        } else if (strncmp(p, "@end", 4) == 0) {
-            cur_key[0] = 0;
-        } else if (cur_key[0] != 0) {
-            jpr_register(cur_key, p); loaded++;
-        }
-    }
-    fclose(f); return loaded;
-}
-
-fn jpr_load_dir(dir_path: char*) {
-    if (g_jpr.loaded) return; g_jpr.loaded = true;
-    DIR* d = opendir(dir_path); if (!d) return;
-    struct dirent* e;
-    while ((e = readdir(d)) != 0) {
-        size_t l = strlen(e->d_name);
-        if (l > 4 && strcmp(e->d_name + l - 4, ".jpr") == 0) {
-            char fp[512]; snprintf(fp, sizeof(fp), "%s/%s", dir_path, e->d_name);
-            jpr_load_file(fp);
-        }
-    }
-    closedir(d);
-}
-
-fn jpr_try_invoke(cls: char*, meth: char*, regs: int64_t*, base: int64_t, arg0: int64_t) -> bool {
-    jpr_load_dir("plugins");
-    char key[256]; snprintf(key, sizeof(key), "%s.%s", cls, meth);
-    for (int64_t i = 0; i < g_jpr.count; i++) {
-        if (strcmp(g_jpr.items[i].key, key) == 0) {
-            char* op = g_jpr.items[i].op;
-            int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1]; int64_t c = regs[arg0 + 2];
-            if (strncmp(op, "clamp(", 6) == 0) { regs[base] = (a < b) ? b : ((a > c) ? c : a); return true; }
-            if (strncmp(op, "signum(", 7) == 0) { regs[base] = (a > 0) ? 1 : ((a < 0) ? -1 : 0); return true; }
-            if (strncmp(op, "parse_int(", 10) == 0) { char* s = (char*)(uintptr_t)a; regs[base] = s ? (int64_t)strtoll(s, 0, 10) : 0; return true; }
-            if (strncmp(op, "now_ms(", 7) == 0) { regs[base] = time_now_ms(); return true; }
-            if (strncmp(op, "mul(", 4) == 0) { regs[base] = a * a; return true; }
-            if (strncmp(op, "add(", 4) == 0) { regs[base] = a + b; return true; }
-        }
-    }
-    return false;
-}
-
+fn jpr_try_invoke(cls: char*, meth: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool;
 fn nvm_shim_invoke(cp: CpPool*, cpi: int64_t, regs: int64_t*, base: int64_t, is_static: bool, heap: Arena*, jctx: NvmJarCtx*) {
     char* cls=""; char* meth=""; char* desc=""; cp_method_info(cp,cpi,&cls,&meth,&desc);
     int64_t arg0=is_static?base:(base+1);
-    if (jpr_try_invoke(cls, meth, regs, base, arg0)) return; int64_t nargs=cp_desc_nargs(desc);
+    if (jpr_try_invoke(cls, meth, regs, base, arg0, heap)) return; int64_t nargs=cp_desc_nargs(desc);
     if (strcmp(cls,"java/io/PrintStream")==0 && strcmp(meth,"println")==0) {
         if (strstr(desc,"Ljava/lang/String;")) { char* s=(char*)regs[arg0]; printf("%s\n",s?s:"null"); }
         else printf("%lld\n",(long long)regs[arg0]);

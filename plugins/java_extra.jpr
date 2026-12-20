@@ -1,5 +1,9 @@
-// License: Open Software Enforcement License (OSE-1.0)
-// Java++ Plugin (.jpr) replicating extra java.lang methods with zero JVM/GC
+// License: LGPL-3.0-only (see plugins/LICENSE)
+// Apps using this plugin may remain proprietary.
+@plugin java_extra
+@version 1.0
+@author AndroidHyper
+@license LGPL-3.0-only
 
 @jpr java/lang/Math.clamp
 clamp(arg0, arg1, arg2)
@@ -19,4 +23,20 @@ now_ms()
 
 @jpr java/lang/Math.square
 mul(arg0, arg0)
+@end
+
+@jpr java/lang/String.toUpperCase
+str_upper(arg0)
+@end
+
+@jpr java/lang/String.toLowerCase
+str_lower(arg0)
+@end
+
+@jpr java/lang/String.trim
+str_trim(arg0)
+@end
+
+@jpr java/lang/String.contains
+str_contains(arg0, arg1)
 @end

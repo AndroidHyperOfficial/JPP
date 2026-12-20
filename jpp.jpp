@@ -1,8 +1,9 @@
-// Java++ 2.0 Self-Hosted Compiler & Toolchain (jpp.jpp)
+// Java++ 1.0 Self-Hosted Compiler & Toolchain (jpp.jpp)
 import jpp_std;
 import jpp_native_backend;
 import jpp_arm32;
 import nativevm;
+import jpr_engine;
 import jpp_cross;
 #include <termios.h>
 
@@ -933,7 +934,7 @@ fn init_project(name: char*) {
     system(cmd);
     char main_p[512]; snprintf(main_p, sizeof(main_p), "%s/src/main.jpp", name);
     FILE* f = fopen(main_p, "w");
-    fprintf(f, "say \"Hello from Java++ 2.0!\"\n");
+    fprintf(f, "say \"Hello from Java++ 1.0!\"\n");
     fclose(f);
     char deps_p[512]; snprintf(deps_p, sizeof(deps_p), "%s/jpp.deps", name);
     FILE* d = fopen(deps_p, "w"); fprintf(d, "# Java++ dependencies\n"); fclose(d);
@@ -941,7 +942,7 @@ fn init_project(name: char*) {
 }
 
 fn run_repl(void) {
-    printf("jpp 2.0 (exit to quit)\n");
+    printf("jpp 1.0 (exit to quit)\n");
     char line[1024];
     const char* pfx = getenv("PREFIX"); if (!pfx) pfx = "/tmp";
     char r_src[512]; char r_bin[512];
@@ -973,9 +974,11 @@ fn run_repl(void) {
 
 fn main(argc: int, argv: char**) -> int {
     if (argc < 2) {
-        printf("jpp 2.0 (NativeVM + Direct ELF64)\n");
+        printf("jpp 1.0 (NativeVM + Direct ELF64)\n");
         printf("  jpp native <file.jpp> [out] [--arch x64|arm64]\n");
         printf("  jpp jar <app.jar>\n");
+        printf("  jpp jar2jpr <app.jar> [out.jpr]\n");
+        printf("  jpp plugins\n");
         printf("  jpp vm <file.nvmc>\n");
         printf("  jpp run [file.jpp] | jpp <file.jpp> [-o out]\n");
         return 0;
@@ -997,6 +1000,13 @@ fn main(argc: int, argv: char**) -> int {
         return 1;
     }
 
+    if (strcmp(argv[1], "jar2jpr") == 0 && argc >= 3) {
+        char out_jpr[300];
+        if (argc >= 4) snprintf(out_jpr, sizeof(out_jpr), "%s", argv[3]);
+        else { char st[256]; get_stem(argv[2], st, sizeof(st)); snprintf(out_jpr, sizeof(out_jpr), "plugins/%s.jpr", st); }
+        return (int)nvm_jar2jpr(argv[2], out_jpr);
+    }
+    if (strcmp(argv[1], "plugins") == 0) { jpr_list_plugins(); return 0; }
     if (strcmp(argv[1], "jar") == 0 && argc >= 3) return (int)nvm_run_jar(argv[2]);
 
     if (strcmp(argv[1], "vm") == 0 && argc >= 3) {
