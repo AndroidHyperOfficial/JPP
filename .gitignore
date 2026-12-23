@@ -2,3 +2,10 @@ jpp
 _t_*
 *.out
 *.o
+*.txt
+*.nvmc
+*.jar
+*.apk
+*.idsig
+cache/
+build_apk/
