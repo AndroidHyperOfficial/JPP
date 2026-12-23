@@ -1,20 +1,24 @@
-# Java++ 1.0
+# Java++ (`jpp`)
 
-Java++ (`.jpp`) is a statically typed language that compiles directly to native machine code (`ARMv7`, `ARM64`, `x86_64`) without Clang or LLVM, and runs `.jar` files and Java libraries through **NativeVM** without a JVM, GraalVM, or a garbage collector.
+Java++ (`.jpp`) is a statically typed language that compiles directly to native ELF binaries without Clang or LLVM, and runs `.jar` bytecode and **JPP SE** Java libraries through **NativeVM** without a JVM, GraalVM, or a garbage collector.
 
-Core files are split into two parts:
-- `jpp_pure.jpp` (prebuilt in `bin/`): pure `.jpp` self-hosting compiler using raw Linux/Android syscalls and bump arenas. No C, no libc, no Clang, no shell calls.
-- `jpp.jpp`, `nativevm.jpp`, `jpr_engine.jpp`, `jpp_cross.jpp`, `jpp_std.jpp`: extended host with NativeVM, `.jpr` plugins, `jar2jpr`, Windows `PE32+`, and Android `.apk` emitters. Builds from `bootstrap.c` with `clang` because it uses POSIX headers (`<sys/mman.h>`, `<dirent.h>`) and optional `apksigner`.
+The codebase has two layers:
 
-## Building from a fresh clone
+- `jpp_pure.jpp` (prebuilt zero-C binaries in `bin/`): self-hosting compiler using raw Linux/Android syscalls and 32 MB `sys_mmap` bump arenas. No C, no libc, no Clang.
+- `jpp.jpp`, `nativevm.jpp`, `jpr_engine.jpp`, `jpp_se.jpp`, `jpp_std.jpp`, `jpp_native_backend.jpp`, `jpp_arm32.jpp`, `jpp_x86.jpp`, `jpp_ppc64.jpp`, `jpp_cross.jpp`: extended host compiler with NativeVM, JPP SE, `.jpr` plugins, `jar2jpr`, Windows `PE32+`, and Android `.apk` output.
 
-Build the full `jpp` toolchain on ARMv7, ARM64, x86_64, Linux, or Termux:
+## Building
+
+Build the bootstrap binary with Clang, then self-host `jpp.jpp` so your `./jpp` binary includes `jpp_se`, `jpp_x86`, `jpp_ppc64`, and the latest `nativevm` changes:
 
 ```sh
 clang -O3 -Wno-everything bootstrap.c -pthread -o jpp
+./jpp jpp.jpp -o jpp_new && mv jpp_new jpp
 ```
 
-Or run the zero-C prebuilt compilers in `bin/` (`568 KB` total) directly without C or Clang:
+*(Note: `bootstrap.c` builds the base stage-1 host; running `./jpp jpp.jpp -o jpp_new` picks up edits in `.jpp` modules until `bootstrap.c` is regenerated.)*
+
+If you only want the pure zero-C compiler, use the prebuilt binaries in `bin/` directly:
 
 ```sh
 ./bin/jpp-linux-armv7 examples/hello_systems.jpp -o hello && ./hello
@@ -23,7 +27,7 @@ Or run the zero-C prebuilt compilers in `bin/` (`568 KB` total) directly without
 ./bin/jpp-linux-armv7 jpp_pure.jpp -o bin/jpp-linux-x86_64 --arch x64
 ```
 
-## Syntax
+## Language Syntax
 
 ```rust
 fn fib(n: int) -> int {
@@ -49,72 +53,79 @@ fn main() -> int {
 }
 ```
 
-The extended compiler also supports `struct`, `impl`, `Result` (`ok` / `err` / `?`), and `{var}` string interpolation.
+The extended compiler (`jpp.jpp`) also supports `import`, `struct`, `impl`, `enum`, `Result` (`ok` / `err` / `?`), `test`, `bench`, and `{var}` string interpolation.
 
-## How it compiles
+## How Compilation Works
 
-`jpp_pure.jpp` parses `.jpp` in a single pass, folds constant expressions, assigns hot loop variables to CPU registers (`r4..r6` on ARMv7, `x19..x25` on ARM64, `rbx`/`r13` on x86_64), uses compact frames on small functions, fuses `MOV+ADD/SUB` and `MUL+ADD` into `MLA`/`MADD` on ARMv7/ARM64, turns binary self-tail recursion (`return f(n - a) + f(n - b)`) into an accumulator loop, and writes `ELF32` / `ELF64` headers straight to disk.
+- **Pure native AOT (`jpp_pure.jpp` / `jpp native`)**: parses `.jpp` in a single pass, folds constant expressions, assigns hot loop variables to hardware registers (`r4..r6` on ARMv7, `x19..x25` on ARM64, `rbx`/`r13` on x86_64), uses compact frames on small functions, fuses `MOV+ADD/SUB` and `MUL+ADD` into `MLA`/`MADD` on ARM, converts binary self-tail recursion (`return f(n - a) + f(n - b)`) into an accumulator loop, and emits `ELF32` / `ELF64` binaries straight to disk.
+- **Zero-GC memory**: at `_start`, standalone binaries map a 32 MB `sys_mmap` bump arena pinned in two registers (`r9`/`r10` on ARMv7, `x27`/`x28` on ARM64, `r14`/`r15` on x86_64). NativeVM uses a shared `Arena` (`g_nvm_heap`) instead of tracing GC.
 
-At `_start`, every binary maps a 32 MB `sys_mmap` arena into two pinned registers (`r9`/`r10` on ARMv7, `x27`/`x28` on ARM64, `r14`/`r15` on x86_64). `arena_alloc()` is a bump pointer add and bounds check.
+## NativeVM, JPP SE, and `.jpr` Plugins
 
-## NativeVM, `.jar`, and `.jpr` Plugins
+**NativeVM (`nativevm.jpp`)** parses `.jar` archives via its own ZIP Central Directory reader and RFC 1951 Deflate decompressor (including `flag = 8` streaming JARs), reads `.class` constant pools and `BootstrapMethods` (`invokedynamic` string concatenation), translates stack bytecode into 32-bit register instructions, caches JIT output to `.nvmc` files, and compiles integer/branch kernels to native machine code:
 
-NativeVM reads `.jar` files through its own ZIP Central Directory parser and RFC 1951 Deflate decompressor (including `flag = 8` streaming JARs), allocates `.class` constant pools and method tables dynamically (no 512/128 caps), handles `BootstrapMethods` (`invokedynamic` string concat), translates stack bytecode into 32-bit register instructions, and runs hot loops through an ARMv7 / ARM64 / x86_64 register-promoted JIT with `.nvmc` disk caching.
+- **Targets in tree**: ARMv7 (`__arm__`), ARM64 (`__aarch64__`), x86_64, 32-bit x86 (`jpp_x86.jpp`), and PPC64 ELFv2 (`jpp_ppc64.jpp`). ARMv7 is tested on real hardware; x86 and PPC64 code generation is newly added and has not yet been executed on native x86/PPC64 hardware.
+- **ARMv7 JIT optimizations**: 4 promoted registers (`r4..r7`), `CMP + JMP_IF` fusion, loop-tail rotation to a single backward conditional branch, `LOAD + SHIFT`/`UBFX` fusion, `DIV`/`MOD` via `/proc/cpuinfo` `idiva` `SDIV`/`MLS` or software fallback, general Hacker's Delight `SMMUL`/`MLS` for constant divisors `>= 3`, straight-line `DIV+MOD` quotient reuse, 4x strength-reduced counting `ADD` loops, and fast stack register passing (`rf[0..15]` zeroing instead of 2 KB `memset`).
 
-Built-in arena-backed shims cover `System.out`, `StringBuilder`, `String`, `Integer` (`valueOf`/`intValue`), `Math`, `ArrayList`, `HashMap`, `List`, and OOP fields (`new`/`getfield`/`putfield`). It is tested on real OpenJDK 21 `javac` + `jar` output (`sum=5050 max=5050`), though it does not cover the full Java SE library (`java.nio`, reflection, Swing, ASM/Mixins).
+**JPP SE (`jpp_se.jpp`)** provides arena-backed, zero-GC implementations for common Java SE classes:
+- `java.lang`: `String`, `StringBuilder`, `Math`, `Integer`, `Long`, `System`
+- `java.util`: `ArrayList`, `List`, `HashMap`, `Map`, `HashSet`, `Set`, `ArrayDeque`, `PriorityQueue` (min-heap), `BitSet`, `Random` (xorshift64*), `Base64` (RFC 4648), `regex.Pattern`, `zip.CRC32` (IEEE 802.3), `concurrent.atomic.AtomicInteger`
+- `java.io` / `java.nio`: `ByteBuffer` (BE/LE), `PrintStream`, `File`, `Files`
 
-**Java++ Plugins (`.jpr`)** let you replace Java library classes with lightweight zero-GC plugins stored in `plugins/`. Plugins support metadata (`@plugin`, `@version`, `@author`, `@license`), zero-GC built-in ops (`clamp`, `signum`, `abs`, `parse_int`, `str_upper`, `str_lower`, `str_trim`, `str_contains`, `now_ms`, etc.), and direct `@bc` NativeVM register bytecode blocks that JIT-compile on load.
+*(Not implemented: Swing/AWT, `java.lang.reflect`, `java.sql`, `java.net` sockets, ASM/Mixins, or full OpenJDK.)*
 
-Convert any `.jar` into a `.jpr` plugin with `jar2jpr`:
+**`.jpr` Plugins (`jpr_engine.jpp`)** load at runtime from `plugins/` using metadata tags (`@plugin`, `@version`, `@author`, `@license`), built-in string/math ops, or `@bc` register bytecode blocks that JIT-compile on load:
+- `plugins/jpp_se.jpr`: `@bc` JIT implementations for `Math.clamp`, `Math.abs`, `Integer.signum`, `Math.min`, `Math.max`, `Math.square`, `Math.sumRange`, `Math.powInt`.
+- `plugins/aggressive.jpr`: `@bc` JIT kernels (`Aggressive.sumLoop`, `Aggressive.bwMix`, `Aggressive.divMod7Sum`, `Aggressive.clamp`, `Aggressive.abs`, `Aggressive.powInt`).
+- `plugins/java_extra.jpr`: string/time helpers (`parseInt`, `currentTimeMillis`, `toUpperCase`, `toLowerCase`, `trim`, `contains`).
+
+## CLI Commands
 
 ```sh
-./jpp jar2jpr mathlib.jar plugins/mathlib.jpr
-./jpp plugins
+./jpp native <file.jpp> [out]   # Compile directly to ELF without Clang
+./jpp run [file.jpp|.jar]       # Compile/run .jpp or .jar
+./jpp <file.jpp> [-o out]       # Transpile and build via Clang
+./jpp check <file.jpp>          # Syntax check only
+./jpp test [file.jpp]           # Run test blocks
+./jpp bench <file.jpp>          # Native compile/run/size benchmark
+./jpp repl | edit <file> | init <dir>
+./jpp jar <app.jar>             # Run .jar on NativeVM
+./jpp jar2jpr <in.jar> [out.jpr]
+./jpp plugins                   # List loaded .jpr plugins
+./jpp vm <file.jpp|.nvmc>       # Run on NativeVM
+./jpp win64 <file.jpp> [out.exe]
+./jpp apk <file.jpp> [out.apk]
+
+# JPP SE & NativeVM checks/benchmarks
+./jpp se-test                   # Self-test JPP SE collections, CRC32, Base64, JIT, .nvmc cache
+./jpp se-bench                  # Measure JIT compile (us), sum50k x500, 1M clamp
+./jpp se-fast                   # Direct r0..r2 leaf ABI benchmark (116B across 1 W^X page)
+./jpp se-rt                     # Bitwise, divmod, ArrayList 200k, HashMap 100k benchmark
+./jpp se-aggr                   # Sub-millisecond (0.00x ms) JIT compile & runtime check
 ```
 
 ## Benchmarks
 
-Measured on `Linux 5.4.274+ armv8l` (32-bit ARMv7 Termux userland) running `bench/aggressive.jpp` with runtime CLI arguments (`20,000,000` LCG/XOR iterations, recursive `fib(32)`, and `500,000` dynamic 32-byte allocations with read/write checksum). All five produced identical output (`[-375495, 2178309, 63746416]`). Best of 3 runs shown for Java++ O4, Clang, and Rust.
+Measured on **Android Termux (`Linux armv8l`, 32-bit ARMv7 userland)** using `./bench/bench_all.sh` and `./jpp se-*` across three integer loops (`sum(1..50,000) x 500`, `i/7 + i%7 (1..10,000) x 100`, and `((x^i)<<1)&0x7FFF (1..50,000) x 200`) plus `./jpp bench bench/aggressive_se.jpp`:
 
-| Language | Compile | Run | Binary Size | Compile vs Rust | Run vs Rust | Size vs Rust |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Java++ 1.0 (O4, ARMv7)** | **16.8 ms** | 269.1 ms | **1,820 B** | **181.92x** | 0.73x | **224.36x** |
-| **Clang `-O3`** | 1,760.4 ms | 206.2 ms | 4,928 B | 1.74x | 0.96x | 82.86x |
-| **Rust `-O`** | 3,056.2 ms | **197.4 ms** | 408,328 B | 1.00x | **1.00x** | 1.00x |
-| **Java 21 (OpenJDK)** | 4,396.9 ms | 677.4 ms | 1,240 B *(needs JRE)* | 0.70x | 0.29x | — |
-| **Python 3** | N/A | 29,779.8 ms | N/A | — | 0.01x | — |
+| Toolchain | Compile | `sum50k x 500` | `divmod x 100` | `bw50k x 200` |
+| :--- | ---: | ---: | ---: | ---: |
+| **JPP NativeVM JIT** | **0.15-0.84 ms** | **13-14 ms** | **7 ms** | 36-37 ms |
+| **JPP Native ELF** (`bench/aggressive_se.jpp`) | 1 ms *(in-proc)* / 28 ms *(CLI)* | 203-208 ms *(1,052 B ELF)* | — | — |
+| **OpenJDK `java`** | 3,527-4,468 ms (`javac`) | 20 ms | 15 ms | **22 ms** |
+| **`clang -O3`** | 398-433 ms | 37-38 ms *(w/ asm barrier)* | 8.5-8.9 ms | **22 ms** |
+| **`gcc -O3`** | 389-409 ms | 36-37 ms *(w/ asm barrier)* | 8.5-8.7 ms | **22 ms** |
+| **`rustc -O`** | 1,730-2,192 ms | 84-86 ms *(w/ `black_box`)* | **5.9 ms** | 50-51 ms |
+| **Python 3** (`1x` run) | interpreted | 6.1-6.5 ms *(`1x`)* | 7.0-7.2 ms *(`1x`)* | 52-54 ms *(`1x`)* |
 
-Higher `x` = faster or smaller. Java++ is still slightly behind LLVM (`clang -O3` / `rustc -O`) on raw CPU speed, and faster than OpenJDK 21 (`2.52x`) and Python 3 (`110.66x`), while compiling 104x–182x faster with tiny standalone binaries.
+Other device timings on the same ARMv7 phone:
+- `./jpp se-aggr`: 3 kernels JIT-compiled in **`0.157 ms`**; single runs: `sum50k = 0.028 ms`, `divmod10k = 0.066 ms`, `bw50k = 0.181 ms`, `PriorityQueue 10k = 3.677 ms`.
+- `./jpp se-fast`: 10 direct-ABI ARMv7 leaf ops (`116 B` in 1 W^X page) mapped in **`15 us`**, `clamp x 1,000,000` in **`5 ms`** (vs `clang -O3` `4 ms`).
+- `./jpp se-rt`: `ArrayList 200k add+get = 6-7 ms`, `HashMap 100k put+get = 44-45 ms`.
+
+*Notes on fairness:* `clang -O3` and `gcc -O3` included an empty `asm volatile` loop barrier inside each inner loop so the compiler wouldn't delete or fold `sum(1..n)` to `n*(n+1)/2` at compile time, `rustc -O` used `std::hint::black_box`, and `Python 3` ran 1x instead of 500x/100x/200x. OpenJDK ran a 200-iter warmup before timing with `System.currentTimeMillis()`.
 
 ## License
 
 - Core compiler and runtime: **GNU General Public License v3.0** (`LICENSE`).
-- `.jpr` plugins in `plugins/`: **GNU Lesser General Public License v3.0** (`plugins/LICENSE`). Changes to a `.jpr` plugin stay open source, and apps or games that use `.jpr` plugins can stay proprietary.
-
----
-
-## JPP SE & NativeVM Updates
-
-- **JPP SE (`jpp_se.jpp`)**: Arena-backed Java SE core (`String`, `StringBuilder`, `Math`, `ArrayList`, `HashMap`, `HashSet`, `ArrayDeque`, `PriorityQueue`, `BitSet`, `Random`, `Base64`, `CRC32`, `Pattern`, `ByteBuffer`, `File`/`Files`, `AtomicInteger`) with O(1) `.jpr` hash lookup (`jpr_engine.jpp`).
-- **NativeVM JIT Backends**: ARMv7, ARM64, x86_64, x86 (`jpp_x86.jpp`), and PPC64 ELFv2 (`jpp_ppc64.jpp`), with compare+branch fusion, loop rotation, magic-multiply constant division, and 4x unrolled counting loops.
-- **Plugins**: `plugins/jpp_se.jpr` and `plugins/aggressive.jpr` (LGPL-3.0-only).
-
-Commands:
-
-    ./jpp se-test
-    ./jpp se-bench
-    ./jpp se-fast
-    ./jpp se-rt
-    ./jpp se-aggr
-    ./bench/bench_all.sh
-
-Device benchmark (Android Termux ARMv7):
-
-| Toolchain | Compile | `sum50k x 500` | `divmod x 100` | `bw50k x 200` |
-| --- | :---: | :---: | :---: | :---: |
-| JPP NativeVM JIT | `0.15-0.28ms` | `13ms` | `7ms` | `36ms` |
-| OpenJDK `java` | `3527ms` | `20ms` | `15ms` | `22ms` |
-| `clang -O3` | `406ms` | `38ms` *(w/ asm barrier)* | `9ms` | `22ms` |
-| `gcc -O3` | `409ms` | `36ms` *(w/ asm barrier)* | `9ms` | `22ms` |
-| `rustc -O` | `1730ms` | `86ms` *(w/ black_box)* | `6ms` | `51ms` |
-| Python3 (1x) | interp | `6.1ms` *(1x)* | `7.0ms` *(1x)* | `53.1ms` *(1x)* |
+- `.jpr` plugins in `plugins/`: **GNU Lesser General Public License v3.0** (`plugins/LICENSE`). Changes to a `.jpr` plugin stay open source, while applications or games using `.jpr` plugins can stay proprietary.
