@@ -4,6 +4,9 @@ import jpp_native_backend;
 import jpp_arm32;
 import nativevm;
 import jpr_engine;
+import jpp_se;
+import jpp_x86;
+import jpp_ppc64;
 import jpp_cross;
 #include <termios.h>
 
@@ -1007,6 +1010,11 @@ fn main(argc: int, argv: char**) -> int {
         return (int)nvm_jar2jpr(argv[2], out_jpr);
     }
     if (strcmp(argv[1], "plugins") == 0) { jpr_list_plugins(); return 0; }
+    if (strcmp(argv[1], "se-test") == 0) return (int)jpp_se_selftest_native();
+    if (strcmp(argv[1], "se-bench") == 0) return (int)jpp_se_bench();
+    if (strcmp(argv[1], "se-fast") == 0) return (int)jpp_se_fast_bench();
+    if (strcmp(argv[1], "se-rt") == 0) return (int)jpp_se_rt();
+    if (strcmp(argv[1], "se-aggr") == 0) return (int)jpp_se_aggr();
     if (strcmp(argv[1], "jar") == 0 && argc >= 3) return (int)nvm_run_jar(argv[2]);
 
     if (strcmp(argv[1], "vm") == 0 && argc >= 3) {

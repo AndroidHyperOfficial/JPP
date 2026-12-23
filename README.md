@@ -90,3 +90,31 @@ Higher `x` = faster or smaller. Java++ is still slightly behind LLVM (`clang -O3
 
 - Core compiler and runtime: **GNU General Public License v3.0** (`LICENSE`).
 - `.jpr` plugins in `plugins/`: **GNU Lesser General Public License v3.0** (`plugins/LICENSE`). Changes to a `.jpr` plugin stay open source, and apps or games that use `.jpr` plugins can stay proprietary.
+
+---
+
+## JPP SE & NativeVM Updates
+
+- **JPP SE (`jpp_se.jpp`)**: Arena-backed Java SE core (`String`, `StringBuilder`, `Math`, `ArrayList`, `HashMap`, `HashSet`, `ArrayDeque`, `PriorityQueue`, `BitSet`, `Random`, `Base64`, `CRC32`, `Pattern`, `ByteBuffer`, `File`/`Files`, `AtomicInteger`) with O(1) `.jpr` hash lookup (`jpr_engine.jpp`).
+- **NativeVM JIT Backends**: ARMv7, ARM64, x86_64, x86 (`jpp_x86.jpp`), and PPC64 ELFv2 (`jpp_ppc64.jpp`), with compare+branch fusion, loop rotation, magic-multiply constant division, and 4x unrolled counting loops.
+- **Plugins**: `plugins/jpp_se.jpr` and `plugins/aggressive.jpr` (LGPL-3.0-only).
+
+Commands:
+
+    ./jpp se-test
+    ./jpp se-bench
+    ./jpp se-fast
+    ./jpp se-rt
+    ./jpp se-aggr
+    ./bench/bench_all.sh
+
+Device benchmark (Android Termux ARMv7):
+
+| Toolchain | Compile | `sum50k x 500` | `divmod x 100` | `bw50k x 200` |
+| --- | :---: | :---: | :---: | :---: |
+| JPP NativeVM JIT | `0.15-0.28ms` | `13ms` | `7ms` | `36ms` |
+| OpenJDK `java` | `3527ms` | `20ms` | `15ms` | `22ms` |
+| `clang -O3` | `406ms` | `38ms` *(w/ asm barrier)* | `9ms` | `22ms` |
+| `gcc -O3` | `409ms` | `36ms` *(w/ asm barrier)* | `9ms` | `22ms` |
+| `rustc -O` | `1730ms` | `86ms` *(w/ black_box)* | `6ms` | `51ms` |
+| Python3 (1x) | interp | `6.1ms` *(1x)* | `7.0ms` *(1x)* | `53.1ms` *(1x)* |

@@ -1,0 +1,826 @@
+// =========================================================================
+// JPP SE 1.0 (jpp_se.jpp) - Zero-GC Java SE Core for NativeVM 2.1
+// License: GPL-3.0 (core runtime); plugins/jpp_se.jpr uses LGPL-3.0-only
+// =========================================================================
+
+struct JppSeSB {
+    data: char*,
+    len: int64_t,
+    cap: int64_t,
+    heap: Arena*,
+}
+
+fn JppSeSB_new(heap: Arena*, init_cap: int64_t) -> JppSeSB* {
+    int64_t cap = init_cap;
+    if (cap < 64) cap = 64;
+    JppSeSB* sb = (JppSeSB*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeSB));
+    sb->data = (char*)(uintptr_t)Arena_alloc(heap, cap);
+    sb->data[0] = 0; sb->len = 0; sb->cap = cap; sb->heap = heap;
+    return sb;
+}
+
+fn JppSeSB_ensure(sb: JppSeSB*, extra: int64_t) {
+    if (sb->len + extra + 1 <= sb->cap) return;
+    int64_t nc = sb->cap * 2;
+    while (nc < sb->len + extra + 1) nc = nc * 2;
+    char* nd = (char*)(uintptr_t)Arena_alloc(sb->heap, nc);
+    if (sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
+    nd[sb->len] = 0; sb->data = nd; sb->cap = nc;
+}
+
+fn JppSeSB_append_cstr(sb: JppSeSB*, s: char*) -> JppSeSB* {
+    if (!s) s = "null";
+    int64_t sl = (int64_t)strlen(s);
+    JppSeSB_ensure(sb, sl);
+    memcpy(sb->data + sb->len, s, (size_t)sl);
+    sb->len = sb->len + sl; sb->data[sb->len] = 0;
+    return sb;
+}
+
+fn JppSeSB_append_char(sb: JppSeSB*, ch: int64_t) -> JppSeSB* {
+    JppSeSB_ensure(sb, 1);
+    sb->data[sb->len] = (char)(ch & 0xFF);
+    sb->len = sb->len + 1; sb->data[sb->len] = 0;
+    return sb;
+}
+
+fn JppSeSB_append_int(sb: JppSeSB*, val: int64_t) -> JppSeSB* {
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
+    return JppSeSB_append_cstr(sb, tmp);
+}
+
+fn jpp_se_str_hash(s: char*) -> int64_t {
+    if (!s) return 0;
+    uint32_t h = 0;
+    for (int64_t i = 0; s[i]; i++) h = h * 31 + (uint8_t)s[i];
+    return (int64_t)(int32_t)h;
+}
+
+fn jpp_se_gcd(a: int64_t, b: int64_t) -> int64_t {
+    int64_t x = a; if (x < 0) x = -x;
+    int64_t y = b; if (y < 0) y = -y;
+    while (y != 0) { int64_t t = x % y; x = y; y = t; }
+    return x;
+}
+
+fn jpp_se_lcm(a: int64_t, b: int64_t) -> int64_t {
+    if (a == 0 || b == 0) return 0;
+    int64_t v = (a / jpp_se_gcd(a, b)) * b;
+    if (v < 0) v = -v;
+    return v;
+}
+
+fn jpp_se_floor_mod(a: int64_t, b: int64_t) -> int64_t {
+    if (b == 0) return 0;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r = r + b;
+    return r;
+}
+
+fn jpp_se_floor_div(a: int64_t, b: int64_t) -> int64_t {
+    if (b == 0) return 0;
+    int64_t q = a / b;
+    if ((a ^ b) < 0 && (q * b != a)) q = q - 1;
+    return q;
+}
+
+fn jpp_se_pow_int(base: int64_t, exp: int64_t) -> int64_t {
+    if (exp < 0) return 0;
+    int64_t r = 1; int64_t b = base; int64_t e = exp;
+    while (e > 0) { if (e & 1) r = r * b; e = e >> 1; if (e > 0) b = b * b; }
+    return r;
+}
+
+fn jpp_se_isqrt(n: int64_t) -> int64_t {
+    if (n <= 0) return 0;
+    int64_t lo = 1; int64_t hi = n; int64_t ans = 1;
+    while (lo <= hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (mid <= n / mid) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ans;
+}
+
+struct JppSeList {
+    items: int64_t*,
+    len: int64_t,
+    cap: int64_t,
+    heap: Arena*,
+}
+
+fn JppSeList_new(heap: Arena*, init_cap: int64_t) -> JppSeList* {
+    int64_t cap = init_cap; if (cap < 16) cap = 16;
+    JppSeList* l = (JppSeList*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeList));
+    l->items = (int64_t*)(uintptr_t)Arena_alloc(heap, cap * 8);
+    l->len = 0; l->cap = cap; l->heap = heap;
+    return l;
+}
+
+fn JppSeList_grow(l: JppSeList*) {
+    int64_t nc = l->cap * 2;
+    int64_t* ni = (int64_t*)(uintptr_t)Arena_alloc(l->heap, nc * 8);
+    if (l->len > 0) memcpy(ni, l->items, (size_t)l->len * 8);
+    l->items = ni; l->cap = nc;
+}
+
+fn JppSeList_add(l: JppSeList*, val: int64_t) -> int64_t {
+    if (l->len >= l->cap) JppSeList_grow(l);
+    l->items[l->len] = val; l->len = l->len + 1;
+    return 1;
+}
+
+fn JppSeList_add_at(l: JppSeList*, idx: int64_t, val: int64_t) {
+    if (idx < 0) idx = 0; if (idx > l->len) idx = l->len;
+    if (l->len >= l->cap) JppSeList_grow(l);
+    for (int64_t i = l->len; i > idx; i--) l->items[i] = l->items[i - 1];
+    l->items[idx] = val; l->len = l->len + 1;
+}
+
+fn JppSeList_get(l: JppSeList*, idx: int64_t) -> int64_t {
+    if (idx < 0 || idx >= l->len) return 0;
+    return l->items[idx];
+}
+
+fn JppSeList_set(l: JppSeList*, idx: int64_t, val: int64_t) -> int64_t {
+    if (idx < 0 || idx >= l->len) return 0;
+    int64_t old = l->items[idx]; l->items[idx] = val; return old;
+}
+
+fn JppSeList_remove_at(l: JppSeList*, idx: int64_t) -> int64_t {
+    if (idx < 0 || idx >= l->len) return 0;
+    int64_t old = l->items[idx];
+    for (int64_t i = idx; i < l->len - 1; i++) l->items[i] = l->items[i + 1];
+    l->len = l->len - 1; return old;
+}
+
+fn JppSeList_index_of(l: JppSeList*, val: int64_t) -> int64_t {
+    for (int64_t i = 0; i < l->len; i++) { if (l->items[i] == val) return i; }
+    return -1;
+}
+
+fn JppSeList_sort(l: JppSeList*) {
+    for (int64_t gap = l->len / 2; gap > 0; gap = gap / 2) {
+        for (int64_t i = gap; i < l->len; i++) {
+            int64_t tmp = l->items[i]; int64_t j = i;
+            while (j >= gap && l->items[j - gap] > tmp) { l->items[j] = l->items[j - gap]; j = j - gap; }
+            l->items[j] = tmp;
+        }
+    }
+}
+
+fn jpp_se_hash_i64(k: int64_t) -> uint64_t {
+#if defined(__arm__)
+    uint32_t hx=(uint32_t)k; hx=(hx^(hx>>16))*0x85ebca6bu; hx=(hx^(hx>>13))*0xc2b2ae35u; return (uint64_t)(hx^(hx>>16));
+#endif
+    uint64_t x = (uint64_t)k;
+    x = x ^ (x >> 30); x = x * (uint64_t)0xbf58476d1ce4e5b9;
+    x = x ^ (x >> 27); x = x * (uint64_t)0x94d049bb133111eb;
+    x = x ^ (x >> 31);
+    return x;
+}
+
+struct JppSeMap {
+    keys: int64_t*,
+    vals: int64_t*,
+    states: uint8_t*,
+    len: int64_t,
+    used: int64_t,
+    cap: int64_t,
+    heap: Arena*,
+}
+
+fn JppSeMap_new(heap: Arena*, init_cap: int64_t) -> JppSeMap* {
+    int64_t cap = 16; while (cap < init_cap) cap = cap * 2;
+    JppSeMap* m = (JppSeMap*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeMap));
+    m->keys = (int64_t*)(uintptr_t)Arena_alloc(heap, cap * 8);
+    m->vals = (int64_t*)(uintptr_t)Arena_alloc(heap, cap * 8);
+    m->states = (uint8_t*)(uintptr_t)Arena_alloc(heap, cap);
+    memset(m->states, 0, (size_t)cap);
+    m->len = 0; m->used = 0; m->cap = cap; m->heap = heap;
+    return m;
+}
+
+fn JppSeMap_insert_raw(m: JppSeMap*, key: int64_t, val: int64_t) -> int64_t {
+    int64_t mask = m->cap - 1;
+    int64_t idx = (int64_t)(jpp_se_hash_i64(key) & (uint64_t)mask);
+    int64_t first_tomb = -1;
+    for (int64_t s = 0; s < m->cap; s++) {
+        uint8_t st = m->states[idx];
+        if (st == 0) {
+            if (first_tomb >= 0) idx = first_tomb; else m->used = m->used + 1;
+            m->keys[idx] = key; m->vals[idx] = val; m->states[idx] = 1; m->len = m->len + 1;
+            return 0;
+        }
+        if (st == 1 && m->keys[idx] == key) { int64_t old = m->vals[idx]; m->vals[idx] = val; return old; }
+        if (st == 2 && first_tomb < 0) first_tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+fn JppSeMap_rehash(m: JppSeMap*, new_cap: int64_t) {
+    int64_t* ok = m->keys; int64_t* ov = m->vals; uint8_t* os = m->states; int64_t oc = m->cap;
+    m->keys = (int64_t*)(uintptr_t)Arena_alloc(m->heap, new_cap * 8);
+    m->vals = (int64_t*)(uintptr_t)Arena_alloc(m->heap, new_cap * 8);
+    m->states = (uint8_t*)(uintptr_t)Arena_alloc(m->heap, new_cap);
+    memset(m->states, 0, (size_t)new_cap);
+    m->len = 0; m->used = 0; m->cap = new_cap;
+    for (int64_t i = 0; i < oc; i++) { if (os[i] == 1) JppSeMap_insert_raw(m, ok[i], ov[i]); }
+}
+
+fn JppSeMap_put(m: JppSeMap*, key: int64_t, val: int64_t) -> int64_t {
+    if (m->used * 10 >= m->cap * 7) {
+        int64_t nc = m->cap;
+        if (m->len * 10 >= m->cap * 5) nc = m->cap * 2;
+        JppSeMap_rehash(m, nc);
+    }
+    return JppSeMap_insert_raw(m, key, val);
+}
+
+fn JppSeMap_get_or_default(m: JppSeMap*, key: int64_t, fallback: int64_t) -> int64_t {
+    int64_t mask = m->cap - 1;
+    int64_t idx = (int64_t)(jpp_se_hash_i64(key) & (uint64_t)mask);
+    for (int64_t s = 0; s < m->cap; s++) {
+        uint8_t st = m->states[idx];
+        if (st == 0) return fallback;
+        if (st == 1 && m->keys[idx] == key) return m->vals[idx];
+        idx = (idx + 1) & mask;
+    }
+    return fallback;
+}
+
+fn JppSeMap_contains_key(m: JppSeMap*, key: int64_t) -> int64_t {
+    int64_t mask = m->cap - 1;
+    int64_t idx = (int64_t)(jpp_se_hash_i64(key) & (uint64_t)mask);
+    for (int64_t s = 0; s < m->cap; s++) {
+        uint8_t st = m->states[idx];
+        if (st == 0) return 0;
+        if (st == 1 && m->keys[idx] == key) return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+fn JppSeMap_remove(m: JppSeMap*, key: int64_t) -> int64_t {
+    int64_t mask = m->cap - 1;
+    int64_t idx = (int64_t)(jpp_se_hash_i64(key) & (uint64_t)mask);
+    for (int64_t s = 0; s < m->cap; s++) {
+        uint8_t st = m->states[idx];
+        if (st == 0) return 0;
+        if (st == 1 && m->keys[idx] == key) { int64_t old = m->vals[idx]; m->states[idx] = 2; m->len = m->len - 1; return old; }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+struct JppSeDeque {
+    items: int64_t*,
+    head: int64_t,
+    len: int64_t,
+    cap: int64_t,
+    heap: Arena*,
+}
+
+fn JppSeDeque_new(heap: Arena*, init_cap: int64_t) -> JppSeDeque* {
+    int64_t cap = 16; while (cap < init_cap) cap = cap * 2;
+    JppSeDeque* d = (JppSeDeque*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeDeque));
+    d->items = (int64_t*)(uintptr_t)Arena_alloc(heap, cap * 8);
+    d->head = 0; d->len = 0; d->cap = cap; d->heap = heap;
+    return d;
+}
+
+fn JppSeDeque_grow(d: JppSeDeque*) {
+    int64_t nc = d->cap * 2;
+    int64_t* ni = (int64_t*)(uintptr_t)Arena_alloc(d->heap, nc * 8);
+    for (int64_t i = 0; i < d->len; i++) ni[i] = d->items[(d->head + i) & (d->cap - 1)];
+    d->items = ni; d->head = 0; d->cap = nc;
+}
+
+fn JppSeDeque_add_last(d: JppSeDeque*, v: int64_t) {
+    if (d->len >= d->cap) JppSeDeque_grow(d);
+    d->items[(d->head + d->len) & (d->cap - 1)] = v; d->len = d->len + 1;
+}
+
+fn JppSeDeque_add_first(d: JppSeDeque*, v: int64_t) {
+    if (d->len >= d->cap) JppSeDeque_grow(d);
+    d->head = (d->head - 1) & (d->cap - 1); d->items[d->head] = v; d->len = d->len + 1;
+}
+
+fn JppSeDeque_remove_first(d: JppSeDeque*) -> int64_t {
+    if (d->len <= 0) return 0;
+    int64_t v = d->items[d->head]; d->head = (d->head + 1) & (d->cap - 1); d->len = d->len - 1;
+    return v;
+}
+
+fn JppSeDeque_remove_last(d: JppSeDeque*) -> int64_t {
+    if (d->len <= 0) return 0;
+    d->len = d->len - 1;
+    return d->items[(d->head + d->len) & (d->cap - 1)];
+}
+
+struct JppSeByteBuf {
+    data: uint8_t*,
+    cap: int64_t,
+    pos: int64_t,
+    lim: int64_t,
+    mark: int64_t,
+}
+
+fn JppSeByteBuf_allocate(heap: Arena*, cap: int64_t) -> JppSeByteBuf* {
+    JppSeByteBuf* b = (JppSeByteBuf*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeByteBuf));
+    b->data = (uint8_t*)(uintptr_t)Arena_alloc(heap, cap);
+    memset(b->data, 0, (size_t)cap);
+    b->cap = cap; b->pos = 0; b->lim = cap; b->mark = -1;
+    return b;
+}
+
+fn JppSeByteBuf_flip(b: JppSeByteBuf*) -> JppSeByteBuf* { b->lim = b->pos; b->pos = 0; b->mark = -1; return b; }
+fn JppSeByteBuf_rewind(b: JppSeByteBuf*) -> JppSeByteBuf* { b->pos = 0; b->mark = -1; return b; }
+fn JppSeByteBuf_clear(b: JppSeByteBuf*) -> JppSeByteBuf* { b->pos = 0; b->lim = b->cap; b->mark = -1; return b; }
+fn JppSeByteBuf_mark(b: JppSeByteBuf*) -> JppSeByteBuf* { b->mark = b->pos; return b; }
+fn JppSeByteBuf_reset(b: JppSeByteBuf*) -> JppSeByteBuf* { if (b->mark >= 0) b->pos = b->mark; return b; }
+fn JppSeByteBuf_remaining(b: JppSeByteBuf*) -> int64_t { return b->lim - b->pos; }
+
+fn JppSeByteBuf_put_u8(b: JppSeByteBuf*, v: int64_t) -> JppSeByteBuf* {
+    if (b->pos < b->lim) { b->data[b->pos] = (uint8_t)(v & 0xFF); b->pos = b->pos + 1; }
+    return b;
+}
+
+fn JppSeByteBuf_get_u8(b: JppSeByteBuf*) -> int64_t {
+    if (b->pos >= b->lim) return 0;
+    int64_t v = (int64_t)b->data[b->pos]; b->pos = b->pos + 1; return v;
+}
+
+fn JppSeByteBuf_put_i32_be(b: JppSeByteBuf*, v: int64_t) -> JppSeByteBuf* {
+    if (b->pos + 4 > b->lim) return b;
+    uint32_t u = (uint32_t)v;
+    b->data[b->pos + 0] = (uint8_t)((u >> 24) & 0xFF);
+    b->data[b->pos + 1] = (uint8_t)((u >> 16) & 0xFF);
+    b->data[b->pos + 2] = (uint8_t)((u >> 8) & 0xFF);
+    b->data[b->pos + 3] = (uint8_t)(u & 0xFF);
+    b->pos = b->pos + 4;
+    return b;
+}
+
+fn JppSeByteBuf_get_i32_be(b: JppSeByteBuf*) -> int64_t {
+    if (b->pos + 4 > b->lim) return 0;
+    uint32_t u = ((uint32_t)b->data[b->pos] << 24) | ((uint32_t)b->data[b->pos + 1] << 16) | ((uint32_t)b->data[b->pos + 2] << 8) | ((uint32_t)b->data[b->pos + 3]);
+    b->pos = b->pos + 4;
+    return (int64_t)(int32_t)u;
+}
+
+fn jpp_se_ext_shim(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, nargs: int64_t, heap: Arena*) -> bool;
+fn jpp_se_shim_invoke(cp: CpPool*, cpi: int64_t, regs: int64_t*, base: int64_t, is_static: bool, heap: Arena*, jctx: NvmJarCtx*) -> bool {
+    char* cls = ""; char* meth = ""; char* desc = "";
+    cp_method_info(cp, cpi, &cls, &meth, &desc);
+    int64_t arg0 = base + 1;
+    if (is_static) arg0 = base;
+    int64_t nargs = cp_desc_nargs(desc);
+
+    if (jpr_try_invoke(cls, meth, regs, base, arg0, heap)) return true;
+
+    if (strcmp(cls, "java/io/PrintStream") == 0) {
+        bool nl = (strcmp(meth, "println") == 0);
+        if (nl || strcmp(meth, "print") == 0) {
+            if (nargs == 0) { if (nl) printf("\n"); }
+            else if (strstr(desc, "Ljava/lang/String;")) {
+                char* s = (char*)(uintptr_t)regs[arg0];
+                if (!s) s = "null";
+                if (nl) printf("%s\n", s); else printf("%s", s);
+            } else {
+                if (nl) printf("%lld\n", (long long)regs[arg0]); else printf("%lld", (long long)regs[arg0]);
+            }
+            return true;
+        }
+    }
+
+    if (strcmp(cls, "java/lang/System") == 0) {
+        if (strcmp(meth, "currentTimeMillis") == 0) { regs[base] = time_now_ms(); return true; }
+        if (strcmp(meth, "nanoTime") == 0) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            regs[base] = (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+            return true;
+        }
+        if (strcmp(meth, "exit") == 0) exit((int)regs[arg0]);
+    }
+
+    if (strcmp(cls, "java/lang/Math") == 0) {
+        int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1]; int64_t c = regs[arg0 + 2];
+        if (strcmp(meth, "abs") == 0)      { if (a < 0) regs[base] = -a; else regs[base] = a; return true; }
+        if (strcmp(meth, "min") == 0)      { if (a < b) regs[base] = a; else regs[base] = b; return true; }
+        if (strcmp(meth, "max") == 0)      { if (a > b) regs[base] = a; else regs[base] = b; return true; }
+        if (strcmp(meth, "clamp") == 0)    { int64_t r = a; if (r < b) r = b; if (r > c) r = c; regs[base] = r; return true; }
+        if (strcmp(meth, "floorDiv") == 0) { regs[base] = jpp_se_floor_div(a, b); return true; }
+        if (strcmp(meth, "floorMod") == 0) { regs[base] = jpp_se_floor_mod(a, b); return true; }
+        if (strcmp(meth, "powInt") == 0)   { regs[base] = jpp_se_pow_int(a, b); return true; }
+        if (strcmp(meth, "isqrt") == 0)    { regs[base] = jpp_se_isqrt(a); return true; }
+        if (strcmp(meth, "gcd") == 0)      { regs[base] = jpp_se_gcd(a, b); return true; }
+        if (strcmp(meth, "lcm") == 0)      { regs[base] = jpp_se_lcm(a, b); return true; }
+    }
+
+    if (strcmp(cls, "java/lang/Integer") == 0) {
+        if (strcmp(meth, "parseInt") == 0) {
+            char* s = (char*)(uintptr_t)regs[arg0];
+            if (s) regs[base] = (int64_t)strtoll(s, 0, 10); else regs[base] = 0;
+            return true;
+        }
+        if (strcmp(meth, "signum") == 0) {
+            int64_t a = regs[arg0];
+            if (a > 0) regs[base] = 1; else if (a < 0) regs[base] = -1; else regs[base] = 0;
+            return true;
+        }
+        if (strcmp(meth, "valueOf") == 0 || strcmp(meth, "intValue") == 0) { regs[base] = regs[arg0]; return true; }
+    }
+
+    if (strcmp(cls, "java/lang/StringBuilder") == 0) {
+        if (strcmp(meth, "<init>") == 0) {
+            JppSeSB* sb = JppSeSB_new(heap, 64);
+            if (nargs > 0 && strstr(desc, "Ljava/lang/String;")) JppSeSB_append_cstr(sb, (char*)(uintptr_t)regs[arg0]);
+            regs[base] = (int64_t)(uintptr_t)sb; return true;
+        }
+        JppSeSB* sb = (JppSeSB*)(uintptr_t)regs[base];
+        if (!sb) return true;
+        if (strcmp(meth, "append") == 0) {
+            if (strstr(desc, "Ljava/lang/String;")) JppSeSB_append_cstr(sb, (char*)(uintptr_t)regs[arg0]);
+            else if (strstr(desc, "(C)")) JppSeSB_append_char(sb, regs[arg0]);
+            else JppSeSB_append_int(sb, regs[arg0]);
+            regs[base] = (int64_t)(uintptr_t)sb; return true;
+        }
+        if (strcmp(meth, "toString") == 0) { regs[base] = (int64_t)(uintptr_t)sb->data; return true; }
+        if (strcmp(meth, "length") == 0)   { regs[base] = sb->len; return true; }
+    }
+
+    if (strcmp(cls, "java/lang/String") == 0) {
+        char* s = (char*)(uintptr_t)regs[base];
+        if (strcmp(meth, "length") == 0)     { if (s) regs[base] = (int64_t)strlen(s); else regs[base] = 0; return true; }
+        if (strcmp(meth, "isEmpty") == 0)    { if (!s || s[0] == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "hashCode") == 0)   { regs[base] = jpp_se_str_hash(s); return true; }
+        if (strcmp(meth, "charAt") == 0)     { if (s) regs[base] = (int64_t)(uint8_t)s[regs[arg0]]; else regs[base] = 0; return true; }
+        if (strcmp(meth, "equals") == 0)     { char* o = (char*)(uintptr_t)regs[arg0]; if (s && o && strcmp(s, o) == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "contains") == 0)   { char* o = (char*)(uintptr_t)regs[arg0]; if (s && o && strstr(s, o) != 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "startsWith") == 0) { char* o = (char*)(uintptr_t)regs[arg0]; if (s && o && strncmp(s, o, strlen(o)) == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "indexOf") == 0) {
+            char* o = (char*)(uintptr_t)regs[arg0];
+            if (!s || !o) { regs[base] = -1; return true; }
+            char* p = strstr(s, o);
+            if (p) regs[base] = (int64_t)(p - s); else regs[base] = -1;
+            return true;
+        }
+        if (strcmp(meth, "toUpperCase") == 0 || strcmp(meth, "toLowerCase") == 0) {
+            if (!s) { regs[base] = 0; return true; }
+            int64_t l = (int64_t)strlen(s); bool up = (meth[2] == 'U');
+            char* out = (char*)(uintptr_t)Arena_alloc(heap, l + 1);
+            for (int64_t i = 0; i < l; i++) {
+                if (up) out[i] = (char)toupper((unsigned char)s[i]);
+                else out[i] = (char)tolower((unsigned char)s[i]);
+            }
+            out[l] = 0; regs[base] = (int64_t)(uintptr_t)out; return true;
+        }
+        if (strcmp(meth, "trim") == 0) {
+            if (!s) { regs[base] = 0; return true; }
+            while (*s == 32 || *s == 9 || *s == 10 || *s == 13) s++;
+            int64_t l = (int64_t)strlen(s);
+            while (l > 0 && (s[l - 1] == 32 || s[l - 1] == 9 || s[l - 1] == 10 || s[l - 1] == 13)) l--;
+            char* out = (char*)(uintptr_t)Arena_alloc(heap, l + 1);
+            memcpy(out, s, (size_t)l); out[l] = 0; regs[base] = (int64_t)(uintptr_t)out; return true;
+        }
+    }
+
+    if (strcmp(cls, "java/util/ArrayList") == 0 || strcmp(cls, "java/util/List") == 0) {
+        if (strcmp(meth, "<init>") == 0) {
+            int64_t ic = 16; if (nargs > 0) ic = regs[arg0];
+            regs[base] = (int64_t)(uintptr_t)JppSeList_new(heap, ic); return true;
+        }
+        JppSeList* l = (JppSeList*)(uintptr_t)regs[base]; if (!l) return true;
+        if (strcmp(meth, "add") == 0)      { if (nargs == 2) JppSeList_add_at(l, regs[arg0], regs[arg0 + 1]); else regs[base] = JppSeList_add(l, regs[arg0]); return true; }
+        if (strcmp(meth, "get") == 0)      { regs[base] = JppSeList_get(l, regs[arg0]); return true; }
+        if (strcmp(meth, "set") == 0)      { regs[base] = JppSeList_set(l, regs[arg0], regs[arg0 + 1]); return true; }
+        if (strcmp(meth, "remove") == 0)   { regs[base] = JppSeList_remove_at(l, regs[arg0]); return true; }
+        if (strcmp(meth, "size") == 0)     { regs[base] = l->len; return true; }
+        if (strcmp(meth, "isEmpty") == 0)  { if (l->len == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "clear") == 0)    { l->len = 0; return true; }
+        if (strcmp(meth, "indexOf") == 0)  { regs[base] = JppSeList_index_of(l, regs[arg0]); return true; }
+        if (strcmp(meth, "contains") == 0) { if (JppSeList_index_of(l, regs[arg0]) >= 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "sort") == 0)     { JppSeList_sort(l); return true; }
+    }
+
+    if (strcmp(cls, "java/util/HashMap") == 0 || strcmp(cls, "java/util/Map") == 0) {
+        if (strcmp(meth, "<init>") == 0) {
+            int64_t ic = 16; if (nargs > 0) ic = regs[arg0];
+            regs[base] = (int64_t)(uintptr_t)JppSeMap_new(heap, ic); return true;
+        }
+        JppSeMap* m = (JppSeMap*)(uintptr_t)regs[base]; if (!m) return true;
+        if (strcmp(meth, "put") == 0)          { regs[base] = JppSeMap_put(m, regs[arg0], regs[arg0 + 1]); return true; }
+        if (strcmp(meth, "get") == 0)          { regs[base] = JppSeMap_get_or_default(m, regs[arg0], 0); return true; }
+        if (strcmp(meth, "getOrDefault") == 0) { regs[base] = JppSeMap_get_or_default(m, regs[arg0], regs[arg0 + 1]); return true; }
+        if (strcmp(meth, "containsKey") == 0)  { regs[base] = JppSeMap_contains_key(m, regs[arg0]); return true; }
+        if (strcmp(meth, "remove") == 0)       { regs[base] = JppSeMap_remove(m, regs[arg0]); return true; }
+        if (strcmp(meth, "size") == 0)         { regs[base] = m->len; return true; }
+        if (strcmp(meth, "isEmpty") == 0)      { if (m->len == 0) regs[base] = 1; else regs[base] = 0; return true; }
+    }
+
+    if (strcmp(cls, "java/util/ArrayDeque") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = (int64_t)(uintptr_t)JppSeDeque_new(heap, 16); return true; }
+        JppSeDeque* d = (JppSeDeque*)(uintptr_t)regs[base]; if (!d) return true;
+        if (strcmp(meth, "addFirst") == 0)    { JppSeDeque_add_first(d, regs[arg0]); return true; }
+        if (strcmp(meth, "addLast") == 0 || strcmp(meth, "add") == 0) { JppSeDeque_add_last(d, regs[arg0]); return true; }
+        if (strcmp(meth, "removeFirst") == 0 || strcmp(meth, "poll") == 0) { regs[base] = JppSeDeque_remove_first(d); return true; }
+        if (strcmp(meth, "removeLast") == 0)  { regs[base] = JppSeDeque_remove_last(d); return true; }
+        if (strcmp(meth, "size") == 0)        { regs[base] = d->len; return true; }
+    }
+
+    if (strcmp(cls, "java/nio/ByteBuffer") == 0) {
+        if (strcmp(meth, "allocate") == 0) { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_allocate(heap, regs[arg0]); return true; }
+        JppSeByteBuf* b = (JppSeByteBuf*)(uintptr_t)regs[base]; if (!b) return true;
+        if (strcmp(meth, "flip") == 0)      { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_flip(b); return true; }
+        if (strcmp(meth, "rewind") == 0)    { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_rewind(b); return true; }
+        if (strcmp(meth, "clear") == 0)     { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_clear(b); return true; }
+        if (strcmp(meth, "mark") == 0)      { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_mark(b); return true; }
+        if (strcmp(meth, "reset") == 0)     { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_reset(b); return true; }
+        if (strcmp(meth, "position") == 0)  { if (nargs == 1) { b->pos = regs[arg0]; regs[base] = (int64_t)(uintptr_t)b; } else regs[base] = b->pos; return true; }
+        if (strcmp(meth, "limit") == 0)     { if (nargs == 1) { b->lim = regs[arg0]; regs[base] = (int64_t)(uintptr_t)b; } else regs[base] = b->lim; return true; }
+        if (strcmp(meth, "capacity") == 0)  { regs[base] = b->cap; return true; }
+        if (strcmp(meth, "remaining") == 0) { regs[base] = JppSeByteBuf_remaining(b); return true; }
+        if (strcmp(meth, "put") == 0)       { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_put_u8(b, regs[arg0]); return true; }
+        if (strcmp(meth, "get") == 0)       { regs[base] = JppSeByteBuf_get_u8(b); return true; }
+        if (strcmp(meth, "putInt") == 0)    { regs[base] = (int64_t)(uintptr_t)JppSeByteBuf_put_i32_be(b, regs[arg0]); return true; }
+        if (strcmp(meth, "getInt") == 0)    { regs[base] = JppSeByteBuf_get_i32_be(b); return true; }
+    }
+
+    if (strcmp(cls, "java/io/File") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = regs[arg0]; return true; }
+        char* p = (char*)(uintptr_t)regs[base]; struct stat st;
+        if (strcmp(meth, "exists") == 0)      { if (p && stat(p, &st) == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "length") == 0)      { if (p && stat(p, &st) == 0) regs[base] = (int64_t)st.st_size; else regs[base] = 0; return true; }
+        if (strcmp(meth, "isDirectory") == 0) { if (p && stat(p, &st) == 0 && S_ISDIR(st.st_mode)) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "delete") == 0)      { if (p && unlink(p) == 0) regs[base] = 1; else regs[base] = 0; return true; }
+    }
+
+    return jpp_se_ext_shim(cls, meth, desc, regs, base, arg0, nargs, heap);
+}
+
+fn jpp_se_precompile_kernel(name: char*, code: int64_t*, len: int64_t, cache_path: char*) -> NvmProgram {
+    NvmProgram pg = { code, len, 0, 0, 0, 0, 0, 0 };
+    if (!nvm_load_cache(cache_path, &pg)) {
+        nvm_jit_compile(&pg);
+        if (pg.jit_ptr != 0) nvm_save_cache(cache_path, &pg, jpp_se_str_hash(name));
+    }
+    return pg;
+}
+
+fn jpp_se_selftest_native() -> int64_t {
+    static int64_t clamp_bc[9] = { 0x01000320, 0x00010331, 0x00010030, 0x00010002, 0x02000322, 0x00010331, 0x00010030, 0x00020002, 0x00000041 };
+    static int64_t sum_bc[8]   = { 0x00000103, 0x00010203, 0x00020322, 0x00030331, 0x02010110, 0x00010214, 0xfffb0030, 0x00000141 };
+    static int64_t div_bc[2]   = { 0x01000013, 0x00000041 };
+    static int64_t mod_bc[2]   = { 0x01000015, 0x00000041 };
+    static int64_t le_bc[2]    = { 0x01000023, 0x00000041 };
+
+    NvmProgram p_clamp = jpp_se_precompile_kernel("Math.clamp", clamp_bc, 9, "cache/jpp_se_clamp.nvmc");
+    NvmProgram p_sum   = jpp_se_precompile_kernel("Math.sumRange", sum_bc, 8, "cache/jpp_se_sum.nvmc");
+    NvmProgram p_div   = jpp_se_precompile_kernel("Math.div", div_bc, 2, "cache/jpp_se_div.nvmc");
+    NvmProgram p_mod   = jpp_se_precompile_kernel("Math.mod", mod_bc, 2, "cache/jpp_se_mod.nvmc");
+    NvmProgram p_le    = jpp_se_precompile_kernel("Math.le", le_bc, 2, "cache/jpp_se_le.nvmc");
+
+    int64_t a_clamp[4] = { 150, 0, 100, 0 };
+    int64_t a_sum[4]   = { 100, 0, 0, 0 };
+    int64_t a_dm[4]    = { -73, 7, 0, 0 };
+    int64_t a_z[4]     = { 42, 0, 0, 0 };
+    int64_t a_le[4]    = { 5, 5, 0, 0 };
+
+    int64_t r1 = nvm_run_ctx(&p_clamp, 0, a_clamp, 4);
+    int64_t r2 = nvm_run_ctx(&p_sum,   0, a_sum,   4);
+    int64_t r3 = nvm_run_ctx(&p_div,   0, a_dm,    4);
+    int64_t r4 = nvm_run_ctx(&p_mod,   0, a_dm,    4);
+    int64_t r5 = nvm_run_ctx(&p_div,   0, a_z,     4);
+    int64_t r6 = nvm_run_ctx(&p_le,    0, a_le,    4);
+
+    Arena h = Arena_new(65536);
+    JppSeSB* sb = JppSeSB_new(&h, 64);
+    for (int64_t i = 0; i < 120; i++) JppSeSB_append_cstr(sb, "0123456789");
+    JppSeList* list = JppSeList_new(&h, 16);
+    for (int64_t i = 200; i >= 1; i--) JppSeList_add(list, i);
+    JppSeList_sort(list);
+    JppSeMap* map = JppSeMap_new(&h, 16);
+    for (int64_t i = 0; i < 200; i++) JppSeMap_put(map, i, i * 3);
+    JppSeMap_put(map, 42, 999); JppSeMap_remove(map, 10);
+    JppSeDeque* dq = JppSeDeque_new(&h, 16);
+    JppSeDeque_add_first(dq, 10); JppSeDeque_add_last(dq, 20); JppSeDeque_add_first(dq, 5);
+    JppSeByteBuf* bb = JppSeByteBuf_allocate(&h, 16);
+    JppSeByteBuf_put_i32_be(bb, -123456); JppSeByteBuf_flip(bb);
+    int64_t bi = JppSeByteBuf_get_i32_be(bb);
+
+    int64_t fails = 0;
+    if (r1 != 100 || r2 != 5050 || r3 != -10 || r4 != -3 || r5 != 0 || r6 != 1) fails = fails + 1;
+    if (sb->len != 1200) fails = fails + 1;
+    if (list->len != 200 || JppSeList_get(list, 0) != 1 || JppSeList_get(list, 199) != 200) fails = fails + 1;
+    if (map->len != 199 || JppSeMap_get_or_default(map, 42, -1) != 999 || JppSeMap_contains_key(map, 10) != 0) fails = fails + 1;
+    if (JppSeDeque_remove_first(dq) != 5 || JppSeDeque_remove_last(dq) != 20 || JppSeDeque_remove_first(dq) != 10) fails = fails + 1;
+    if (bi != -123456) fails = fails + 1;
+
+    int64_t pr[8] = { 0, 150, 0, 100, 0, 0, 0, 0 };
+    if (jpr_try_invoke("java/lang/Math", "clamp", pr, 0, 1, &h)) {
+        if (pr[0] != 100) fails = fails + 1;
+    }
+
+    printf("[JPP SE] clamp=%lld(%lldB) sum=%lld(%lldB) div=%lld mod=%lld div0=%lld le=%lld sb=%lld list=%lld map=%lld bb=%lld fails=%lld\n",
+           (long long)r1, (long long)p_clamp.jit_len, (long long)r2, (long long)p_sum.jit_len,
+           (long long)r3, (long long)r4, (long long)r5, (long long)r6,
+           (long long)sb->len, (long long)list->len, (long long)map->len, (long long)bi, (long long)fails);
+    return fails;
+}
+fn jpp_se_bench() -> int64_t {
+    static int64_t sbc[8]={0x00000103,0x00010203,0x00020322,0x00030331,0x02010110,0x00010214,0xfffb0030,0x00000141};
+    static int64_t cbc[9]={0x01000320,0x00010331,0x00010030,0x00010002,0x02000322,0x00010331,0x00010030,0x00020002,0x00000041};
+    struct timespec a; struct timespec b;
+    clock_gettime(CLOCK_MONOTONIC,&a); NvmProgram ps={sbc,8,0,0,0,0,0,0}; nvm_jit_compile(&ps); clock_gettime(CLOCK_MONOTONIC,&b);
+    int64_t cus=((int64_t)(b.tv_sec-a.tv_sec)*1000000000+(b.tv_nsec-a.tv_nsec))/1000;
+    NvmProgram pc={cbc,9,0,0,0,0,0,0}; nvm_jit_compile(&pc);
+    int64_t sa[4]={50000,0,0,0}; int64_t sr=0;
+    int64_t t0=time_now_ms(); for(int64_t k=0;k<500;k++) sr=nvm_run_ctx(&ps,0,sa,4); int64_t t1=time_now_ms();
+    int64_t ca[4]={150,0,100,0}; int64_t cr=0;
+    int64_t t2=time_now_ms(); for(int64_t k=0;k<1000000;k++){ca[0]=k&255;cr+=nvm_run_ctx(&pc,0,ca,4);} int64_t t3=time_now_ms();
+    printf("[JPP SE native] jit=%lldus | sum50k x500=%lld(%lldB) %lldms | clamp x1M=%lld(%lldB) %lldms\n",(long long)cus,(long long)sr,(long long)ps.jit_len,(long long)(t1-t0),(long long)cr,(long long)pc.jit_len,(long long)(t3-t2));
+    return 0;
+}
+fn jpp_se_fast_bench() -> int64_t {
+#if defined(__arm__)
+    typedef int32_t (*SeF3)(int32_t, int32_t, int32_t);
+    static uint32_t mc[29] = {
+      0xE1500001u,0xB1A00001u,0xE1500002u,0xC1A00002u,0xE12FFF1Eu, // 0: clamp (20B)
+      0xE3500000u,0xB2600000u,0xE12FFF1Eu,                         // 20: abs (12B)
+      0xE1500001u,0xC1A00001u,0xE12FFF1Eu,                         // 32: min (12B)
+      0xE1500001u,0xB1A00001u,0xE12FFF1Eu,                         // 44: max (12B)
+      0xE3500000u,0xC3A00001u,0xB3E00000u,0xE12FFF1Eu,             // 56: signum (16B)
+      0xE0000001u,0xE12FFF1Eu,                                     // 72: and (8B)
+      0xE1800001u,0xE12FFF1Eu,                                     // 80: or (8B)
+      0xE0200001u,0xE12FFF1Eu,                                     // 88: xor (8B)
+      0xE201101Fu,0xE1A00110u,0xE12FFF1Eu,                         // 96: shl (12B)
+      0xE2600000u,0xE12FFF1Eu };                                   // 108: neg (8B)
+    struct timespec a; struct timespec b; clock_gettime(CLOCK_MONOTONIC, &a);
+    int64_t pg = os_alloc_rw(4096); memcpy((void*)pg, mc, 116); os_make_exec(pg, 4096);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    int64_t cus = ((int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec)) / 1000;
+    SeF3 f_cl=(SeF3)(pg+0); SeF3 f_ab=(SeF3)(pg+20); SeF3 f_mn=(SeF3)(pg+32);
+    SeF3 f_mx=(SeF3)(pg+44); SeF3 f_sg=(SeF3)(pg+56); SeF3 f_sh=(SeF3)(pg+96); SeF3 f_ng=(SeF3)(pg+108);
+    int64_t fails = 0;
+    if (f_ab(-77,0,0)!=77 || f_mn(3,9,0)!=3 || f_mx(3,9,0)!=9 || f_sg(-9,0,0)!=-1 || f_sg(0,0,0)!=0 || f_sg(9,0,0)!=1 || f_sh(1,32,0)!=1 || f_ng(42,0,0)!=-42) fails = 1;
+    int32_t s = 0; int64_t t0 = time_now_ms();
+    for (int32_t i = 0; i < 1000000; i++) s = s + f_cl(i & 255, 0, 100);
+    int64_t t1 = time_now_ms(); if (s != 80270316) fails = fails + 1;
+    printf("[JPP SE fast-ABI] 10 native ops (116B, 1 page) mapped=%lldus | clamp x1M=%lld (%lldms) | fails=%lld\n", (long long)cus, (long long)s, (long long)(t1 - t0), (long long)fails);
+    return fails;
+#else
+    return jpp_se_bench();
+#endif
+}
+fn jpp_se_rt() -> int64_t {
+    static int64_t bw_bc[12]={0x00010103,0x00010203,0x00020322,0x00070331,0x02010118,0x00010303,0x03010119,0x7fff0303,0x03010116,0x00010214,0xfff70030,0x00000141};
+    static int64_t dm_bc[13]={0x00000103,0x00010203,0x00020322,0x00080331,0x00070303,0x03020313,0x03010110,0x00070303,0x03020315,0x03010110,0x00010214,0xfff60030,0x00000141};
+    NvmProgram pb={bw_bc,12,0,0,0,0,0,0}; nvm_jit_compile(&pb);
+    NvmProgram pd={dm_bc,13,0,0,0,0,0,0}; nvm_jit_compile(&pd);
+    int64_t ab[4]={50000,0,0,0}; int64_t rb=0; int64_t t0=time_now_ms();
+    for(int64_t k=0;k<200;k++) rb=nvm_run_ctx(&pb,0,ab,4); int64_t t1=time_now_ms();
+    int64_t ad[4]={10000,0,0,0}; int64_t rd=0; int64_t t2=time_now_ms();
+    for(int64_t k=0;k<100;k++) rd=nvm_run_ctx(&pd,0,ad,4); int64_t t3=time_now_ms();
+    Arena h=Arena_new(4194304); int64_t t4=time_now_ms();
+    JppSeList* l=JppSeList_new(&h,16); for(int64_t i=0;i<200000;i++) JppSeList_add(l,i);
+    int64_t ls=0; for(int64_t i=0;i<200000;i++) ls+=JppSeList_get(l,i); int64_t t5=time_now_ms();
+    JppSeMap* m=JppSeMap_new(&h,16); int64_t t6=time_now_ms();
+    for(int64_t i=0;i<100000;i++) JppSeMap_put(m,i,i+1);
+    int64_t ms=0; for(int64_t i=0;i<100000;i++) ms+=JppSeMap_get_or_default(m,i,0); int64_t t7=time_now_ms();
+    printf("[JPP SE RT] bw=%lld(%lldms) divmod=%lld(%lldms) list200k=%lld(%lldms) map100k=%lld(%lldms)\n",(long long)rb,(long long)(t1-t0),(long long)rd,(long long)(t3-t2),(long long)ls,(long long)(t5-t4),(long long)ms,(long long)(t7-t6));
+    return 0;
+}
+
+struct JppSePQ { items: int64_t*, len: int64_t, cap: int64_t, heap: Arena*, }
+fn JppSePQ_new(heap: Arena*, ic: int64_t) -> JppSePQ* {
+    int64_t c = ic; if (c < 16) c = 16;
+    JppSePQ* q = (JppSePQ*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSePQ));
+    q->items = (int64_t*)(uintptr_t)Arena_alloc(heap, c * 8); q->len = 0; q->cap = c; q->heap = heap; return q;
+}
+fn JppSePQ_offer(q: JppSePQ*, v: int64_t) {
+    if (q->len >= q->cap) { int64_t nc = q->cap * 2; int64_t* ni = (int64_t*)(uintptr_t)Arena_alloc(q->heap, nc * 8); memcpy(ni, q->items, (size_t)q->len * 8); q->items = ni; q->cap = nc; }
+    int64_t i = q->len; q->len = q->len + 1; q->items[i] = v;
+    while (i > 0) { int64_t p = (i - 1) / 2; if (q->items[p] <= q->items[i]) break; int64_t t = q->items[p]; q->items[p] = q->items[i]; q->items[i] = t; i = p; }
+}
+fn JppSePQ_poll(q: JppSePQ*) -> int64_t {
+    if (q->len <= 0) return 0; int64_t top = q->items[0]; q->len = q->len - 1; q->items[0] = q->items[q->len]; int64_t i = 0;
+    while (1) { int64_t l = i * 2 + 1; int64_t r = l + 1; int64_t s = i; if (l < q->len && q->items[l] < q->items[s]) s = l; if (r < q->len && q->items[r] < q->items[s]) s = r; if (s == i) break; int64_t t = q->items[i]; q->items[i] = q->items[s]; q->items[s] = t; i = s; }
+    return top;
+}
+struct JppSeBitSet { words: uint64_t*, nwords: int64_t, }
+fn JppSeBitSet_new(heap: Arena*, nb: int64_t) -> JppSeBitSet* {
+    int64_t nw = (nb + 63) / 64; if (nw < 4) nw = 4;
+    JppSeBitSet* b = (JppSeBitSet*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeBitSet));
+    b->words = (uint64_t*)(uintptr_t)Arena_alloc(heap, nw * 8); memset(b->words, 0, (size_t)nw * 8); b->nwords = nw; return b;
+}
+fn JppSeBitSet_set(b: JppSeBitSet*, bit: int64_t) { int64_t w = bit / 64; if (w >= 0 && w < b->nwords) b->words[w] = b->words[w] | ((uint64_t)1 << (bit & 63)); }
+fn JppSeBitSet_get(b: JppSeBitSet*, bit: int64_t) -> int64_t { int64_t w = bit / 64; if (w >= 0 && w < b->nwords && (b->words[w] & ((uint64_t)1 << (bit & 63))) != 0) return 1; return 0; }
+
+static uint32_t g_se_crc[256]; static bool g_se_crc_ok = false;
+fn jpp_se_crc32(crc: uint32_t, data: uint8_t*, len: int64_t) -> uint32_t {
+    if (!g_se_crc_ok) { for (uint32_t i = 0; i < 256u; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) { if ((c & 1u) != 0u) c = 0xEDB88320u ^ (c >> 1); else c = c >> 1; } g_se_crc[i] = c; } g_se_crc_ok = true; }
+    uint32_t c = crc ^ 0xFFFFFFFFu; for (int64_t i = 0; i < len; i++) c = g_se_crc[(c ^ data[i]) & 0xFFu] ^ (c >> 8); return c ^ 0xFFFFFFFFu;
+}
+fn jpp_se_b64_enc(heap: Arena*, src: char*, len: int64_t) -> char* {
+    static char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char* o = (char*)(uintptr_t)Arena_alloc(heap, ((len + 2) / 3) * 4 + 1); int64_t j = 0;
+    for (int64_t i = 0; i < len; i = i + 3) {
+        uint32_t x = (uint8_t)src[i]; uint32_t y = 0; uint32_t z = 0;
+        if (i + 1 < len) y = (uint8_t)src[i + 1]; if (i + 2 < len) z = (uint8_t)src[i + 2];
+        uint32_t n = (x << 16) | (y << 8) | z;
+        o[j++] = a[(n >> 18) & 63u]; o[j++] = a[(n >> 12) & 63u];
+        if (i + 1 < len) o[j++] = a[(n >> 6) & 63u]; else o[j++] = '=';
+        if (i + 2 < len) o[j++] = a[n & 63u]; else o[j++] = '=';
+    } o[j] = 0; return o;
+}
+fn jpp_se_b64_v(c: int64_t) -> int64_t {
+    if (c >= 'A' && c <= 'Z') return c - 'A'; if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52; if (c == '+') return 62; if (c == '/') return 63; return -1;
+}
+fn jpp_se_b64_dec(heap: Arena*, src: char*) -> char* {
+    if (!src) return ""; int64_t sl = (int64_t)strlen(src);
+    char* o = (char*)(uintptr_t)Arena_alloc(heap, sl + 4); int64_t j = 0;
+    for (int64_t i = 0; i + 3 < sl; i = i + 4) {
+        int64_t a = jpp_se_b64_v((uint8_t)src[i]); int64_t b = jpp_se_b64_v((uint8_t)src[i+1]);
+        int64_t c = jpp_se_b64_v((uint8_t)src[i+2]); int64_t d = jpp_se_b64_v((uint8_t)src[i+3]);
+        if (a < 0 || b < 0) break; o[j++] = (char)((a << 2) | (b >> 4));
+        if (c >= 0) o[j++] = (char)(((b & 15) << 4) | (c >> 2)); if (d >= 0) o[j++] = (char)(((c & 3) << 6) | d);
+    } o[j] = 0; return o;
+}
+struct JppSeRng { state: uint64_t, }
+struct JppSeAtom { val: int64_t, }
+fn jpp_se_ext_shim(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, nargs: int64_t, heap: Arena*) -> bool {
+    if (strcmp(cls, "java/util/HashSet") == 0 || strcmp(cls, "java/util/Set") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = (int64_t)(uintptr_t)JppSeMap_new(heap, 16); return true; }
+        JppSeMap* m = (JppSeMap*)(uintptr_t)regs[base]; if (!m) return true;
+        if (strcmp(meth, "add") == 0) { int64_t p = JppSeMap_contains_key(m, regs[arg0]); JppSeMap_put(m, regs[arg0], 1); if (p == 0) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "contains") == 0) { regs[base] = JppSeMap_contains_key(m, regs[arg0]); return true; }
+        if (strcmp(meth, "remove") == 0) { regs[base] = JppSeMap_remove(m, regs[arg0]); return true; }
+        if (strcmp(meth, "size") == 0) { regs[base] = m->len; return true; }
+    }
+    if (strcmp(cls, "java/util/PriorityQueue") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = (int64_t)(uintptr_t)JppSePQ_new(heap, 16); return true; }
+        JppSePQ* q = (JppSePQ*)(uintptr_t)regs[base]; if (!q) return true;
+        if (strcmp(meth, "offer") == 0 || strcmp(meth, "add") == 0) { JppSePQ_offer(q, regs[arg0]); regs[base] = 1; return true; }
+        if (strcmp(meth, "poll") == 0) { regs[base] = JppSePQ_poll(q); return true; }
+        if (strcmp(meth, "peek") == 0) { if (q->len > 0) regs[base] = q->items[0]; else regs[base] = 0; return true; }
+        if (strcmp(meth, "size") == 0) { regs[base] = q->len; return true; }
+    }
+    if (strcmp(cls, "java/util/BitSet") == 0) {
+        if (strcmp(meth, "<init>") == 0) { int64_t nb = 256; if (nargs > 0) nb = regs[arg0]; regs[base] = (int64_t)(uintptr_t)JppSeBitSet_new(heap, nb); return true; }
+        JppSeBitSet* b = (JppSeBitSet*)(uintptr_t)regs[base]; if (!b) return true;
+        if (strcmp(meth, "set") == 0) { JppSeBitSet_set(b, regs[arg0]); return true; }
+        if (strcmp(meth, "get") == 0) { regs[base] = JppSeBitSet_get(b, regs[arg0]); return true; }
+    }
+    if (strcmp(cls, "java/util/Base64") == 0) {
+        char* s = (char*)(uintptr_t)regs[arg0];
+        if (strcmp(meth, "encode") == 0) { regs[base] = (int64_t)(uintptr_t)jpp_se_b64_enc(heap, s, s ? (int64_t)strlen(s) : 0); return true; }
+        if (strcmp(meth, "decode") == 0) { regs[base] = (int64_t)(uintptr_t)jpp_se_b64_dec(heap, s); return true; }
+    }
+    if (strcmp(cls, "java/util/zip/CRC32") == 0 && strcmp(meth, "crc32") == 0) {
+        char* s = (char*)(uintptr_t)regs[arg0]; regs[base] = (int64_t)jpp_se_crc32(0u, (uint8_t*)s, s ? (int64_t)strlen(s) : 0); return true;
+    }
+    if (strcmp(cls, "java/util/Random") == 0) {
+        if (strcmp(meth, "<init>") == 0) { JppSeRng* r = (JppSeRng*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeRng)); r->state = (uint64_t)(nargs > 0 ? regs[arg0] : time_now_ms()) | 1u; regs[base] = (int64_t)(uintptr_t)r; return true; }
+        JppSeRng* r = (JppSeRng*)(uintptr_t)regs[base]; if (!r) return true;
+        uint64_t x = r->state; x = x ^ (x >> 12); x = x ^ (x << 25); x = x ^ (x >> 27); r->state = x;
+        uint64_t v = x * (uint64_t)0x2545F4914F6CDD1D;
+        if (strcmp(meth, "nextInt") == 0) { if (nargs > 0 && regs[arg0] > 0) regs[base] = (int64_t)(v % (uint64_t)regs[arg0]); else regs[base] = (int64_t)(int32_t)v; return true; }
+        if (strcmp(meth, "nextLong") == 0) { regs[base] = (int64_t)v; return true; }
+    }
+    if (strcmp(cls, "java/util/regex/Pattern") == 0 && strcmp(meth, "matches") == 0) {
+        if (regex_match((char*)(uintptr_t)regs[arg0], (char*)(uintptr_t)regs[arg0 + 1])) regs[base] = 1; else regs[base] = 0; return true;
+    }
+    if (strcmp(cls, "java/nio/file/Files") == 0) {
+        if (strcmp(meth, "readString") == 0) { Result r = file_read((char*)(uintptr_t)regs[arg0]); regs[base] = (int64_t)(uintptr_t)r.value; return true; }
+        if (strcmp(meth, "writeString") == 0) { if (file_write((char*)(uintptr_t)regs[arg0], (char*)(uintptr_t)regs[arg0 + 1])) regs[base] = 1; else regs[base] = 0; return true; }
+    }
+    if (strcmp(cls, "java/util/concurrent/atomic/AtomicInteger") == 0) {
+        if (strcmp(meth, "<init>") == 0) { JppSeAtom* a = (JppSeAtom*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(JppSeAtom)); a->val = nargs > 0 ? regs[arg0] : 0; regs[base] = (int64_t)(uintptr_t)a; return true; }
+        JppSeAtom* a = (JppSeAtom*)(uintptr_t)regs[base]; if (!a) return true;
+        if (strcmp(meth, "incrementAndGet") == 0) { regs[base] = __sync_add_and_fetch(&a->val, 1); return true; }
+        if (strcmp(meth, "compareAndSet") == 0) { if (__sync_bool_compare_and_swap(&a->val, regs[arg0], regs[arg0 + 1])) regs[base] = 1; else regs[base] = 0; return true; }
+    }
+    return false;
+}
+fn jpp_se_ns() -> int64_t { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + (int64_t)t.tv_nsec; }
+fn jpp_se_aggr() -> int64_t {
+    static int64_t sbc[8]={0x00000103,0x00010203,0x00020322,0x00030331,0x02010110,0x00010214,0xfffb0030,0x00000141};
+    static int64_t dmb[13]={0x00000103,0x00010203,0x00020322,0x00080331,0x00070303,0x03020313,0x03010110,0x00070303,0x03020315,0x03010110,0x00010214,0xfff60030,0x00000141};
+    static int64_t bwb[12]={0x00010103,0x00010203,0x00020322,0x00070331,0x02010118,0x00010303,0x03010119,0x7fff0303,0x03010116,0x00010214,0xfff70030,0x00000141};
+    int64_t c0=jpp_se_ns(); NvmProgram ps={sbc,8,0,0,0,0,0,0}; nvm_jit_compile(&ps); NvmProgram pd={dmb,13,0,0,0,0,0,0}; nvm_jit_compile(&pd); NvmProgram pb={bwb,12,0,0,0,0,0,0}; nvm_jit_compile(&pb); int64_t c1=jpp_se_ns();
+    int64_t sa[4]={50000,0,0,0}; int64_t sr=0; int64_t r0=jpp_se_ns(); sr=nvm_run_ctx(&ps,0,sa,4); int64_t r1=jpp_se_ns();
+    int64_t da[4]={10000,0,0,0}; int64_t dr=0; int64_t r2=jpp_se_ns(); dr=nvm_run_ctx(&pd,0,da,4); int64_t r3=jpp_se_ns();
+    int64_t ba[4]={50000,0,0,0}; int64_t br=0; int64_t r4=jpp_se_ns(); br=nvm_run_ctx(&pb,0,ba,4); int64_t r5=jpp_se_ns();
+    Arena h=Arena_new(2097152);
+    int64_t p0=jpp_se_ns(); JppSePQ* pq=JppSePQ_new(&h,16); for(int64_t i=10000;i>=1;i--)JppSePQ_offer(pq,i); int64_t pt=0; for(int64_t i=0;i<10000;i++)pt+=JppSePQ_poll(pq); int64_t p1=jpp_se_ns();
+    uint32_t crc=jpp_se_crc32(0u,(uint8_t*)"123456789",9);
+    char* b64=jpp_se_b64_enc(&h,"JPP SE 2.0",10); char* dec=jpp_se_b64_dec(&h,b64);
+    JppSeBitSet* bs=JppSeBitSet_new(&h,128); JppSeBitSet_set(bs,99);
+    int64_t fail=0; if(sr!=1250025000||dr!=7169284||br!=24188||pt!=50005000||crc!=0xCBF43926u||strcmp(dec,"JPP SE 2.0")!=0||JppSeBitSet_get(bs,99)!=1)fail=1;
+    printf("[JPP SE AGGR] compile_3fns=%.3fms | sum50k=%.3fms | divmod10k=%.3fms | bw50k=%.3fms | pq10k=%.3fms | crc=0x%08x | fail=%lld\n",
+           (double)(c1-c0)/1000000.0,(double)(r1-r0)/1000000.0,(double)(r3-r2)/1000000.0,(double)(r5-r4)/1000000.0,(double)(p1-p0)/1000000.0,(unsigned int)crc,(long long)fail);
+    return fail;
+}

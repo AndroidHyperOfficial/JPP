@@ -5,13 +5,7 @@
 @author AndroidHyper
 @license LGPL-3.0-only
 
-@jpr java/lang/Math.clamp
-clamp(arg0, arg1, arg2)
-@end
 
-@jpr java/lang/Integer.signum
-signum(arg0)
-@end
 
 @jpr java/lang/Integer.parseInt
 parse_int(arg0)
@@ -21,9 +15,6 @@ parse_int(arg0)
 now_ms()
 @end
 
-@jpr java/lang/Math.square
-mul(arg0, arg0)
-@end
 
 @jpr java/lang/String.toUpperCase
 str_upper(arg0)

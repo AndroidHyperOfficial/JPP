@@ -1,0 +1,37 @@
+// License: LGPL-3.0-only (see plugins/LICENSE)
+@plugin jpp_se
+@version 1.0
+@author AndroidHyper
+@license LGPL-3.0-only
+
+@jpr java/lang/Math.clamp (III)I
+@bc 01000320 00010331 00010030 00010002 02000322 00010331 00010030 00020002 00000041
+@end
+
+@jpr java/lang/Math.abs (I)I
+@bc 00000103 01000220 00010231 00000041 00010011 00000041
+@end
+
+@jpr java/lang/Integer.signum (I)I
+@bc 00000103 01000222 00040231 01000220 00040231 00000003 00000041 00010003 00000041 ffff0003 00000041
+@end
+
+@jpr java/lang/Math.min (II)I
+@bc 01000220 00010231 00010002 00000041
+@end
+
+@jpr java/lang/Math.max (II)I
+@bc 01000222 00010231 00010002 00000041
+@end
+
+@jpr java/lang/Math.square (I)I
+@bc 00000012 00000041
+@end
+
+@jpr java/lang/Math.sumRange (I)I
+@bc 00000103 00010203 00020322 00030331 02010110 00010214 fffb0030 00000141
+@end
+
+@jpr java/lang/Math.powInt (II)I
+@bc 00010203 00000303 03010322 00010331 00000241 00020212 ffff0114 fff90030
+@end
