@@ -1,0 +1,410 @@
+// Java++ PowerPC 32-bit (PPC32) Big-Endian ELF32 + Multi-Pass IR Backend (jpp_ppc32.jpp)
+// 100% Zero-C Pure JPP (self-host compatible). Target: Linux PPC32 (EM_PPC = 20, ELFDATA2MSB = 2).
+//
+// Register map:
+//   r0       = volatile/syscall nr (NEVER base in addi/lwz/stw!)
+//   r1       = stack pointer (16-byte aligned)
+//   r3..r9   = ABI args / return value in r3
+//   r10..r12 = backend scratch registers
+//   r14..r27 = 14 linear-scan allocatable virtual registers (max_regs = 14)
+//   r28      = arena bump pointer
+//   r29      = arena end pointer
+//   r30      = frame pointer (spill slots at positive offsets from r30)
+//   r31      = entry stack pointer (argc/argv)
+
+fn c_u16_be(ctx: int, v: int) {
+    let b = ctx[4]; let l = ctx[5];
+    mem_put8(b, l, (v >> 8) & 255); mem_put8(b, l + 1, v & 255);
+    ctx[5] = l + 2;
+}
+fn c_u32_be(ctx: int, v: int) {
+    let b = ctx[4]; let l = ctx[5];
+    mem_put8(b, l,     (v >> 24) & 255);
+    mem_put8(b, l + 1, (v >> 16) & 255);
+    mem_put8(b, l + 2, (v >> 8) & 255);
+    mem_put8(b, l + 3, v & 255);
+    ctx[5] = l + 4;
+}
+fn c_patch16_be(ctx: int, off: int, v: int) {
+    let b = ctx[4];
+    mem_put8(b, off,     (v >> 8) & 255);
+    mem_put8(b, off + 1, v & 255);
+}
+fn c_patch32_be(ctx: int, off: int, v: int) {
+    let b = ctx[4];
+    mem_put8(b, off,     (v >> 24) & 255);
+    mem_put8(b, off + 1, (v >> 16) & 255);
+    mem_put8(b, off + 2, (v >> 8) & 255);
+    mem_put8(b, off + 3, v & 255);
+}
+fn c_get32_be(ctx: int, off: int) -> int {
+    let b = ctx[4];
+    return (mem_get8(b, off) << 24) | (mem_get8(b, off + 1) << 16) |
+           (mem_get8(b, off + 2) << 8) | mem_get8(b, off + 3);
+}
+fn b_u16_be(buf: int, lp: int, v: int) {
+    let l = lp[0];
+    mem_put8(buf, l, (v >> 8) & 255); mem_put8(buf, l + 1, v & 255);
+    lp[0] = l + 2;
+}
+fn b_u32_be(buf: int, lp: int, v: int) {
+    let l = lp[0];
+    mem_put8(buf, l,     (v >> 24) & 255);
+    mem_put8(buf, l + 1, (v >> 16) & 255);
+    mem_put8(buf, l + 2, (v >> 8) & 255);
+    mem_put8(buf, l + 3, v & 255);
+    lp[0] = l + 4;
+}
+
+// --- Shared Big-Endian Static ELF32 Writer (EM_PPC=20 or EM_68K=4, vbase=0x00010000) ---
+fn pure_write_elf32_be(ctx: int, out_path: int, e_mach: int) -> int {
+    let clen = ctx[5]; let eoff = 84; let vbase = 65536; let tot = eoff + clen;
+    let elf = arena_alloc(tot + 32); let lp = arena_alloc(16); lp[0] = 0;
+
+    b_u32_be(elf, lp, 0x7F454C46);
+    b_u8(elf, lp, 1); b_u8(elf, lp, 2); b_u8(elf, lp, 1); b_u8(elf, lp, 0);
+    b_u32_be(elf, lp, 0); b_u32_be(elf, lp, 0);
+    b_u16_be(elf, lp, 2); b_u16_be(elf, lp, e_mach); b_u32_be(elf, lp, 1);
+    b_u32_be(elf, lp, vbase + eoff); b_u32_be(elf, lp, 52); b_u32_be(elf, lp, 0); b_u32_be(elf, lp, 0);
+    b_u16_be(elf, lp, 52); b_u16_be(elf, lp, 32); b_u16_be(elf, lp, 1);
+    b_u16_be(elf, lp, 40); b_u16_be(elf, lp, 0);  b_u16_be(elf, lp, 0);
+
+    b_u32_be(elf, lp, 1); b_u32_be(elf, lp, 0); b_u32_be(elf, lp, vbase); b_u32_be(elf, lp, vbase);
+    b_u32_be(elf, lp, tot); b_u32_be(elf, lp, tot); b_u32_be(elf, lp, 5); b_u32_be(elf, lp, 65536);
+
+    let cb = ctx[4];
+    for i in 0..clen { b_u8(elf, lp, mem_get8(cb, i)); }
+
+    let ur = sys_unlink(out_path); let fd = sys_open(out_path, 577, 493);
+    if fd < 0 { return 0; }
+    sys_write(fd, elf, lp[0]); sys_close(fd); sys_chmod(out_path, 493);
+    return 1;
+}
+
+// --- PPC32 Instruction Encoders ---
+fn q_addi(ctx: int, d: int, a: int, im: int)  { c_u32_be(ctx, (14 << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+fn q_addis(ctx: int, d: int, a: int, im: int) { c_u32_be(ctx, (15 << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+fn q_li(ctx: int, d: int, im: int)            { q_addi(ctx, d, 0, im); }
+fn q_lis(ctx: int, d: int, im: int)           { q_addis(ctx, d, 0, im); }
+fn q_ori(ctx: int, a: int, s: int, im: int)   { c_u32_be(ctx, (24 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+fn q_xori(ctx: int, a: int, s: int, im: int)  { c_u32_be(ctx, (26 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+fn q_andi(ctx: int, a: int, s: int, im: int)  { c_u32_be(ctx, (28 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+fn q_mulli(ctx: int, d: int, a: int, im: int) { c_u32_be(ctx, (7 << 26)  | ((d & 31) << 21) | ((a & 31) << 16) | (im & 65535)); }
+
+fn q_imm32(ctx: int, d: int, im: int) {
+    if im >= -32768 && im <= 32767 { q_li(ctx, d, im); return; }
+    q_lis(ctx, d, (im >> 16) & 65535);
+    let lo = im & 65535;
+    if lo != 0 { q_ori(ctx, d, d, lo); }
+}
+
+fn q_xo(ctx: int, d: int, a: int, b: int, xo: int) { c_u32_be(ctx, (31 << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | (xo << 1)); }
+fn q_xs(ctx: int, a: int, s: int, b: int, xo: int) { c_u32_be(ctx, (31 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | (xo << 1)); }
+
+fn q_mr(ctx: int, a: int, s: int)              { if a != s { q_xs(ctx, a, s, s, 444); } }
+fn q_add(ctx: int, d: int, a: int, b: int)     { q_xo(ctx, d, a, b, 266); }
+fn q_sub(ctx: int, d: int, a: int, b: int)     { q_xo(ctx, d, b, a, 40); }
+fn q_mullw(ctx: int, d: int, a: int, b: int)   { q_xo(ctx, d, a, b, 235); }
+fn q_divw(ctx: int, d: int, a: int, b: int)    { q_xo(ctx, d, a, b, 491); }
+fn q_neg(ctx: int, d: int, a: int)             { q_xo(ctx, d, a, 0, 104); }
+fn q_and(ctx: int, a: int, s: int, b: int)     { q_xs(ctx, a, s, b, 28); }
+fn q_or(ctx: int, a: int, s: int, b: int)      { q_xs(ctx, a, s, b, 444); }
+fn q_xor(ctx: int, a: int, s: int, b: int)     { q_xs(ctx, a, s, b, 316); }
+fn q_slw(ctx: int, a: int, s: int, b: int)     { q_xs(ctx, a, s, b, 24); }
+fn q_sraw(ctx: int, a: int, s: int, b: int)    { q_xs(ctx, a, s, b, 792); }
+fn q_srawi(ctx: int, a: int, s: int, sh: int)  { c_u32_be(ctx, (31 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | ((sh & 31) << 11) | (824 << 1)); }
+fn q_rlwinm(ctx: int, a: int, s: int, sh: int, mb: int, me: int) {
+    c_u32_be(ctx, (21 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | ((me & 31) << 1));
+}
+fn q_slwi(ctx: int, a: int, s: int, n: int)    { q_rlwinm(ctx, a, s, n & 31, 0, 31 - (n & 31)); }
+fn q_cmpw(ctx: int, a: int, b: int)            { c_u32_be(ctx, (31 << 26) | ((a & 31) << 16) | ((b & 31) << 11)); }
+fn q_cmpwi(ctx: int, a: int, im: int)          { c_u32_be(ctx, (11 << 26) | ((a & 31) << 16) | (im & 65535)); }
+fn q_mfcr(ctx: int, d: int)                    { c_u32_be(ctx, (31 << 26) | ((d & 31) << 21) | (19 << 1)); }
+
+fn q_lwz(ctx: int, d: int, a: int, off: int)   { c_u32_be(ctx, (32 << 26) | ((d & 31) << 21) | ((a & 31) << 16) | (off & 65535)); }
+fn q_stw(ctx: int, s: int, a: int, off: int)   { c_u32_be(ctx, (36 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (off & 65535)); }
+fn q_stwu(ctx: int, s: int, a: int, off: int)  { c_u32_be(ctx, (37 << 26) | ((s & 31) << 21) | ((a & 31) << 16) | (off & 65535)); }
+fn q_lbzx(ctx: int, d: int, a: int, b: int)    { q_xo(ctx, d, a, b, 87); }
+fn q_stbx(ctx: int, s: int, a: int, b: int)    { q_xo(ctx, s, a, b, 215); }
+fn q_lwzx(ctx: int, d: int, a: int, b: int)    { q_xo(ctx, d, a, b, 23); }
+fn q_stwx(ctx: int, s: int, a: int, b: int)    { q_xo(ctx, s, a, b, 151); }
+
+fn q_mflr(ctx: int, d: int)                    { c_u32_be(ctx, (31 << 26) | ((d & 31) << 21) | (8 << 16) | (339 << 1)); }
+fn q_mtlr(ctx: int, s: int)                    { c_u32_be(ctx, (31 << 26) | ((s & 31) << 21) | (8 << 16) | (467 << 1)); }
+fn q_blr(ctx: int)                             { c_u32_be(ctx, 0x4E800020); }
+fn q_sc(ctx: int)                              { c_u32_be(ctx, 0x44000002); }
+fn q_b(ctx: int, off: int) -> int              { let p = ctx[5]; c_u32_be(ctx, (18 << 26) | (off & 67108860)); return p; }
+fn q_bl(ctx: int, off: int) -> int             { let p = ctx[5]; c_u32_be(ctx, (18 << 26) | (off & 67108860) | 1); return p; }
+
+fn q_bc(ctx: int, cc: int, off: int) -> int {
+    let mut bo = 12; let mut bi = 2;
+    if cc == 1 { bo = 4; bi = 2; }
+    else if cc == 2 { bo = 12; bi = 0; }
+    else if cc == 3 { bo = 4;  bi = 1; }
+    else if cc == 4 { bo = 12; bi = 1; }
+    else if cc == 5 { bo = 4;  bi = 0; }
+    let p = ctx[5]; c_u32_be(ctx, (16 << 26) | (bo << 21) | (bi << 16) | (off & 65532)); return p;
+}
+
+fn q_setcc(ctx: int, d: int, cc: int) {
+    q_mfcr(ctx, 11);
+    if cc == 0      { q_rlwinm(ctx, d, 11, 3, 31, 31); }
+    else if cc == 1 { q_rlwinm(ctx, d, 11, 3, 31, 31); q_xori(ctx, d, d, 1); }
+    else if cc == 2 { q_rlwinm(ctx, d, 11, 1, 31, 31); }
+    else if cc == 3 { q_rlwinm(ctx, d, 11, 2, 31, 31); q_xori(ctx, d, d, 1); }
+    else if cc == 4 { q_rlwinm(ctx, d, 11, 2, 31, 31); }
+    else            { q_rlwinm(ctx, d, 11, 1, 31, 31); q_xori(ctx, d, d, 1); }
+}
+
+fn q_patch_b(ctx: int, po: int, to: int) {
+    let orig = c_get32_be(ctx, po);
+    let opc = (orig >> 26) & 63;
+    let rel = to - po;
+    if opc == 16 { c_patch32_be(ctx, po, (orig & -65536) | (rel & 65532)); }
+    else         { c_patch32_be(ctx, po, (orig & -67108861) | (rel & 67108860)); }
+}
+
+fn q_load_v(ctx: int, dst_r: int, v: int) -> int {
+    let rmap = ctx[36]; let smap = ctx[37]; let pr = rmap[v];
+    if pr >= 0 { if dst_r == 0 { return 14 + pr; } q_mr(ctx, dst_r, 14 + pr); return dst_r; }
+    let mut r = dst_r; if r == 0 { r = 11; }
+    q_lwz(ctx, r, 30, 80 + smap[v] * 4); return r;
+}
+fn q_dst_reg(ctx: int, v: int) -> int { let rmap = ctx[36]; let pr = rmap[v]; if pr >= 0 { return 14 + pr; } return 11; }
+fn q_commit_v(ctx: int, v: int, src_r: int) {
+    let rmap = ctx[36]; let smap = ctx[37]; let pr = rmap[v];
+    if pr >= 0 { q_mr(ctx, 14 + pr, src_r); return; }
+    q_stw(ctx, src_r, 30, 80 + smap[v] * 4);
+}
+
+fn q_emit_startup(ctx: int) {
+    let cp = ctx[13];
+    q_mr(ctx, 31, 1);
+    q_li(ctx, 3, 0); q_lis(ctx, 4, 256); q_li(ctx, 5, 3); q_li(ctx, 6, 34); q_li(ctx, 7, -1); q_li(ctx, 8, 0);
+    q_li(ctx, 0, 192); q_sc(ctx);
+    q_mr(ctx, 28, 3); q_addis(ctx, 29, 3, 256);
+    cp[0] = q_bl(ctx, 0); cp[1] = "main"; ctx[14] = 1;
+    q_li(ctx, 0, 1); q_sc(ctx);
+}
+
+fn q_emit_helpers(ctx: int) {
+    ctx[22] = ctx[5];
+    q_mflr(ctx, 0); q_stwu(ctx, 1, 1, -48); q_stw(ctx, 0, 1, 52);
+    q_addi(ctx, 4, 1, 39); q_li(ctx, 5, 10); q_li(ctx, 6, 0); q_stbx(ctx, 5, 4, 6);
+    q_li(ctx, 7, 0); q_cmpwi(ctx, 3, 0); let sn = q_bc(ctx, 5, 0);
+    q_li(ctx, 7, 1); q_neg(ctx, 3, 3); q_patch_b(ctx, sn, ctx[5]);
+    q_li(ctx, 8, 10); let lt = ctx[5];
+    q_addi(ctx, 4, 4, -1); q_divw(ctx, 9, 3, 8); q_mullw(ctx, 10, 9, 8); q_sub(ctx, 10, 3, 10);
+    q_addi(ctx, 10, 10, 48); q_stbx(ctx, 10, 4, 6); q_mr(ctx, 3, 9);
+    q_cmpwi(ctx, 3, 0); q_bc(ctx, 1, lt - ctx[5]);
+    q_cmpwi(ctx, 7, 0); let sm = q_bc(ctx, 0, 0);
+    q_addi(ctx, 4, 4, -1); q_li(ctx, 10, 45); q_stbx(ctx, 10, 4, 6); q_patch_b(ctx, sm, ctx[5]);
+    q_addi(ctx, 5, 1, 40); q_sub(ctx, 5, 5, 4); q_li(ctx, 3, 1); q_li(ctx, 0, 4); q_sc(ctx);
+    q_lwz(ctx, 0, 1, 52); q_mtlr(ctx, 0); q_addi(ctx, 1, 1, 48); q_blr(ctx);
+
+    ctx[23] = ctx[5];
+    q_mflr(ctx, 0); q_stwu(ctx, 1, 1, -32); q_stw(ctx, 0, 1, 36);
+    q_mr(ctx, 4, 3); q_li(ctx, 5, 0); let sl = ctx[5];
+    q_lbzx(ctx, 6, 4, 5); q_cmpwi(ctx, 6, 0); let se = q_bc(ctx, 0, 0);
+    q_addi(ctx, 5, 5, 1); q_b(ctx, sl - ctx[5]); q_patch_b(ctx, se, ctx[5]);
+    q_li(ctx, 3, 1); q_li(ctx, 0, 4); q_sc(ctx);
+    q_li(ctx, 6, 10); q_li(ctx, 7, 0); q_addi(ctx, 4, 1, 16); q_stbx(ctx, 6, 4, 7);
+    q_li(ctx, 3, 1); q_li(ctx, 5, 1); q_li(ctx, 0, 4); q_sc(ctx);
+    q_lwz(ctx, 0, 1, 36); q_mtlr(ctx, 0); q_addi(ctx, 1, 1, 32); q_blr(ctx);
+}
+
+fn q_emit_ir(ctx: int, nparams: int) {
+    let ir = ctx[32]; let ln = ctx[33];
+    let frame_sz = (96 + ctx[39] * 4 + 15) & -16;
+    let l_off = arena_alloc(16384);
+    let bp_off = arena_alloc(32768); let bp_lbl = arena_alloc(32768); let mut bpc = 0;
+    let ret_p = arena_alloc(1024); let mut ret_c = 0;
+
+    q_mflr(ctx, 0); q_stwu(ctx, 1, 1, -frame_sz); q_stw(ctx, 0, 1, frame_sz + 4); q_stw(ctx, 30, 1, 76);
+    for k in 0..14 { q_stw(ctx, 14 + k, 1, 16 + k * 4); }
+    q_mr(ctx, 30, 1);
+    for p in 0..nparams { if p < 7 { q_commit_v(ctx, p, 3 + p); } }
+
+    for i in 0..ln {
+        let o = i << 3;
+        let op = ir[o]; let d = ir[o + 1]; let a = ir[o + 2]; let b = ir[o + 3]; let ex = ir[o + 4];
+        if op == 16 { l_off[d] = ctx[5]; }
+        else if op == 1 { let ra = q_load_v(ctx, 0, a); q_commit_v(ctx, d, ra); }
+        else if op == 2 { let rd = q_dst_reg(ctx, d); q_imm32(ctx, rd, a); q_commit_v(ctx, d, rd); }
+        else if op >= 3 && op <= 12 {
+            let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); let rd = q_dst_reg(ctx, d);
+            if op == 3 { q_add(ctx, rd, ra, rb); }
+            else if op == 4 { q_sub(ctx, rd, ra, rb); }
+            else if op == 5 { q_mullw(ctx, rd, ra, rb); }
+            else if op == 6 { q_divw(ctx, rd, ra, rb); }
+            else if op == 7 { q_divw(ctx, 10, ra, rb); q_mullw(ctx, 10, 10, rb); q_sub(ctx, rd, ra, 10); }
+            else if op == 8 { q_slw(ctx, rd, ra, rb); }
+            else if op == 9 { q_sraw(ctx, rd, ra, rb); }
+            else if op == 10 { q_and(ctx, rd, ra, rb); }
+            else if op == 11 { q_or(ctx, rd, ra, rb); }
+            else { q_xor(ctx, rd, ra, rb); }
+            q_commit_v(ctx, d, rd);
+        }
+        else if op == 13 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); q_neg(ctx, rd, ra); q_commit_v(ctx, d, rd); }
+        else if op == 14 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); q_cmpwi(ctx, ra, 0); q_setcc(ctx, rd, 0); q_commit_v(ctx, d, rd); }
+        else if op == 15 { let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); let rd = q_dst_reg(ctx, d); q_cmpw(ctx, ra, rb); q_setcc(ctx, rd, ex); q_commit_v(ctx, d, rd); }
+        else if op == 17 { bp_off[bpc] = q_b(ctx, 0); bp_lbl[bpc] = d; bpc = bpc + 1; }
+        else if op == 18 { let ra = q_load_v(ctx, 0, a); q_cmpwi(ctx, ra, 0); bp_off[bpc] = q_bc(ctx, 0, 0); bp_lbl[bpc] = d; bpc = bpc + 1; }
+        else if op == 19 { let ra = q_load_v(ctx, 0, a); q_cmpwi(ctx, ra, 0); bp_off[bpc] = q_bc(ctx, 1, 0); bp_lbl[bpc] = d; bpc = bpc + 1; }
+        else if op == 20 { let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); q_cmpw(ctx, ra, rb); bp_off[bpc] = q_bc(ctx, ex, 0); bp_lbl[bpc] = d; bpc = bpc + 1; }
+        else if op == 39 {
+            let ra = q_load_v(ctx, 0, a);
+            if b >= -32768 && b <= 32767 { q_cmpwi(ctx, ra, b); } else { q_imm32(ctx, 12, b); q_cmpw(ctx, ra, 12); }
+            bp_off[bpc] = q_bc(ctx, ex, 0); bp_lbl[bpc] = d; bpc = bpc + 1;
+        }
+        else if op == 21 { let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); let rd = q_dst_reg(ctx, d); q_lwzx(ctx, rd, ra, rb); q_commit_v(ctx, d, rd); }
+        else if op == 22 { let rs = q_load_v(ctx, 10, d); let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); q_stwx(ctx, rs, ra, rb); }
+        else if op == 23 { let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); let rd = q_dst_reg(ctx, d); q_lbzx(ctx, rd, ra, rb); q_commit_v(ctx, d, rd); }
+        else if op == 24 { let rs = q_load_v(ctx, 10, d); let ra = q_load_v(ctx, 11, a); let rb = q_load_v(ctx, 12, b); q_stbx(ctx, rs, ra, rb); }
+        else if op == 25 { let ra = q_load_v(ctx, 0, a); q_mr(ctx, 3 + d, ra); }
+        else if op == 26 { let cp = ctx[13]; let cc = ctx[14]; cp[cc * 2] = ctx[5]; cp[cc * 2 + 1] = a; ctx[14] = cc + 1; q_bl(ctx, 0); q_commit_v(ctx, d, 3); }
+        else if op == 27 { let ra = q_load_v(ctx, 0, a); q_mr(ctx, 3, ra); ret_p[ret_c] = q_b(ctx, 0); ret_c = ret_c + 1; }
+        else if op == 30 {
+            let sp = ctx[8]; let sc = ctx[9]; let rd = q_dst_reg(ctx, d);
+            sp[sc * 3] = ctx[5]; sp[sc * 3 + 1] = rd; sp[sc * 3 + 2] = a; ctx[9] = sc + 1;
+            q_lis(ctx, rd, 0); q_ori(ctx, rd, rd, 0); q_commit_v(ctx, d, rd);
+        }
+        else if op == 31 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= -32768 && b <= 32767 { q_addi(ctx, rd, ra, b); } else { q_imm32(ctx, 12, b); q_add(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+        else if op == 32 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= -32767 && b <= 32768 { q_addi(ctx, rd, ra, -b); } else { q_imm32(ctx, 12, b); q_sub(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+        else if op == 33 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); q_slwi(ctx, rd, ra, b); q_commit_v(ctx, d, rd); }
+        else if op == 34 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); q_srawi(ctx, rd, ra, b); q_commit_v(ctx, d, rd); }
+        else if op == 35 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= 0 && b <= 65535 { q_andi(ctx, rd, ra, b); } else { q_imm32(ctx, 12, b); q_and(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+        else if op == 36 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= 0 && b <= 65535 { q_ori(ctx, rd, ra, b); } else { q_imm32(ctx, 12, b); q_or(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+        else if op == 37 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= 0 && b <= 65535 { q_xori(ctx, rd, ra, b); } else { q_imm32(ctx, 12, b); q_xor(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+        else if op == 38 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= -32768 && b <= 32767 { q_cmpwi(ctx, ra, b); } else { q_imm32(ctx, 12, b); q_cmpw(ctx, ra, 12); } q_setcc(ctx, rd, ex); q_commit_v(ctx, d, rd); }
+        else if op == 40 { q_li(ctx, 0, a); q_sc(ctx); q_commit_v(ctx, d, 3); }
+        else if op == 41 {
+            let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d);
+            q_addi(ctx, 11, ra, 7); q_imm32(ctx, 12, -8); q_and(ctx, 11, 11, 12);
+            q_mr(ctx, rd, 28); q_add(ctx, 12, 28, 11); q_cmpw(ctx, 12, 29);
+            let sk = q_bc(ctx, 4, 0); q_mr(ctx, 28, 12); q_patch_b(ctx, sk, ctx[5]); q_commit_v(ctx, d, rd);
+        }
+        else if op == 42 {
+            let ra = q_load_v(ctx, 10, a); let rb = q_load_v(ctx, 11, b); let rc = q_load_v(ctx, 12, ex);
+            let rd = q_dst_reg(ctx, d); q_mullw(ctx, 10, ra, rb); q_add(ctx, rd, 10, rc); q_commit_v(ctx, d, rd);
+        }
+        else if op == 43 { let ra = q_load_v(ctx, 0, a); let rd = q_dst_reg(ctx, d); if b >= -32768 && b <= 32767 { q_mulli(ctx, rd, ra, b); } else { q_imm32(ctx, 12, b); q_mullw(ctx, rd, ra, 12); } q_commit_v(ctx, d, rd); }
+    }
+
+    for k in 0..bpc { q_patch_b(ctx, bp_off[k], l_off[bp_lbl[k]]); }
+    let ep = ctx[5]; for k in 0..ret_c { q_patch_b(ctx, ret_p[k], ep); }
+    for k in 0..14 { q_lwz(ctx, 14 + k, 1, 16 + k * 4); }
+    q_lwz(ctx, 30, 1, 76); q_lwz(ctx, 0, 1, frame_sz + 4); q_mtlr(ctx, 0); q_addi(ctx, 1, 1, frame_sz); q_blr(ctx);
+}
+
+fn q_finalize_elf(ctx: int, out_p: int) -> int {
+    let cp = ctx[13]; let fns = ctx[10]; let fos = ctx[11];
+    for c in 0..ctx[14] {
+        let mut toff = 0;
+        for fi in 0..ctx[12] { if s_eq(fns[fi], cp[c * 2 + 1]) != 0 { toff = fos[fi]; } }
+        q_patch_b(ctx, cp[c * 2], toff);
+    }
+    let rob = ctx[5]; let ro = ctx[6];
+    for i in 0..ctx[7] { c_u8(ctx, mem_get8(ro, i)); }
+    let sp = ctx[8]; let v_entry = 65620;
+    for i in 0..ctx[9] {
+        let io = sp[i * 3]; let reg = sp[i * 3 + 1]; let addr = v_entry + rob + sp[i * 3 + 2];
+        c_patch32_be(ctx, io,     (15 << 26) | ((reg & 31) << 21) | ((addr >> 16) & 65535));
+        c_patch32_be(ctx, io + 4, (24 << 26) | ((reg & 31) << 21) | ((reg & 31) << 16) | (addr & 65535));
+    }
+    return pure_write_elf32_be(ctx, out_p, 20);
+}
+
+// PPC32 Hardware Loop (CTR/bdnz) + O(1) Gauss Sum + 8x Affine Recurrence
+fn q_mtctr(ctx: int, rs: int) { c_u32_be(ctx, (31 << 26) | ((rs & 31) << 21) | (9 << 16) | (467 << 1)); }
+fn q_bdnz(ctx: int, off: int) -> int { let p = ctx[5]; c_u32_be(ctx, (16 << 26) | (16 << 21) | (off & 65532)); return p; }
+fn q_srwi(ctx: int, a: int, s: int, n: int) { q_rlwinm(ctx, a, s, 32 - n, n, 31); }
+
+fn q_emit_gauss_sum(ctx: int, r_s: int, r_i: int, lim: int) {
+    q_imm32(ctx, 11, lim);
+    q_sub(ctx, 12, 11, r_i);            // r12 = cnt = lim - i
+    q_cmpwi(ctx, 12, 0);
+    let sk = q_bc(ctx, 3, 0);           // ble skip
+    q_add(ctx, 11, r_i, 11);
+    q_addi(ctx, 11, 11, -1);            // r11 = i + lim - 1
+    q_andi(ctx, 0, 12, 1);              // sets CR0
+    let od = q_bc(ctx, 1, 0);           // bne odd
+    q_srwi(ctx, 12, 12, 1);
+    let j1 = q_b(ctx, 0);
+    q_patch_b(ctx, od, ctx[5]);
+    q_srwi(ctx, 11, 11, 1);
+    q_patch_b(ctx, j1, ctx[5]);
+    q_mullw(ctx, 12, 12, 11);
+    q_add(ctx, r_s, r_s, 12);
+    q_imm32(ctx, r_i, lim);
+    q_patch_b(ctx, sk, ctx[5]);
+}
+
+fn q_emit_affine8(ctx: int, r_x: int, r_i: int, lim: int, a1: int, c1: int) {
+    let a2 = a1 * a1; let c2 = c1 * (a1 + 1);
+    let a4 = a2 * a2; let c4 = c2 * (a2 + 1);
+    let a8 = a4 * a4; let c8 = c4 * (a4 + 1);
+    q_imm32(ctx, 11, lim);
+    q_sub(ctx, 12, 11, r_i);            // k = lim - i
+    q_cmpwi(ctx, 12, 0);
+    let ska = q_bc(ctx, 3, 0);          // ble skip_all
+    q_andi(ctx, 10, 12, 7);             // rem = k & 7
+    q_srwi(ctx, 12, 12, 3);             // q = k >> 3
+    q_cmpwi(ctx, 12, 0);
+    let sk8 = q_bc(ctx, 0, 0);          // beq tail
+    q_mtctr(ctx, 12);
+    q_imm32(ctx, 11, a8);
+    q_imm32(ctx, 12, c8);
+    let l8 = ctx[5];
+    q_mullw(ctx, r_x, r_x, 11);
+    q_add(ctx, r_x, r_x, 12);
+    q_bdnz(ctx, l8 - ctx[5]);           // zero-overhead hardware loop!
+    q_patch_b(ctx, sk8, ctx[5]);
+    q_cmpwi(ctx, 10, 0);
+    let skt = q_bc(ctx, 0, 0);          // beq done
+    q_mtctr(ctx, 10);
+    q_imm32(ctx, 11, a1);
+    q_imm32(ctx, 12, c1);
+    let lt = ctx[5];
+    q_mullw(ctx, r_x, r_x, 11);
+    q_add(ctx, r_x, r_x, 12);
+    q_bdnz(ctx, lt - ctx[5]);
+    q_patch_b(ctx, skt, ctx[5]);
+    q_imm32(ctx, r_i, lim);
+    q_patch_b(ctx, ska, ctx[5]);
+}
+
+fn q_emit_xor_shl(ctx: int, rv: int, k: int) { q_slwi(ctx, 11, rv, k); q_xor(ctx, rv, rv, 11); }
+fn q_emit_xor_asr(ctx: int, rv: int, k: int) { q_srawi(ctx, 11, rv, k); q_xor(ctx, rv, rv, 11); }
+fn q_rot_begin(ctx: int, r_i: int, lim: int) -> int {
+    q_imm32(ctx, 11, lim); q_sub(ctx, 12, 11, r_i); q_cmpwi(ctx, 12, 0);
+    let sk = q_bc(ctx, 3, 0); q_mtctr(ctx, 12); return sk;
+}
+fn q_rot_end(ctx: int, top: int, sk: int, r_i: int, lim: int) {
+    q_bdnz(ctx, top - ctx[5]); q_imm32(ctx, r_i, lim); q_patch_b(ctx, sk, ctx[5]);
+}
+
+fn q_emit_sieve_s1(ctx: int, ra: int, rk: int, rlim: int, rstep: int, val: int) {
+    q_li(ctx, 12, val & 255);
+    q_cmpw(ctx, rk, rlim);
+    let sk = q_bc(ctx, 4, 0); // bge skip
+    let lp = ctx[5];
+    q_stbx(ctx, 12, ra, rk);
+    q_add(ctx, rk, rk, rstep);
+    q_cmpw(ctx, rk, rlim);
+    q_bc(ctx, 2, lp - ctx[5]); // blt lp
+    q_patch_b(ctx, sk, ctx[5]);
+}
+fn q_emit_sieve_s2(ctx: int, ra: int, rm: int, rlim: int, rc: int) {
+    q_sub(ctx, 12, rlim, rm); q_cmpwi(ctx, 12, 0);
+    let sk = q_bc(ctx, 3, 0);
+    q_mtctr(ctx, 12);
+    let lp = ctx[5];
+    q_lbzx(ctx, 11, ra, rm);
+    q_cmpwi(ctx, 11, 0);
+    q_setcc(ctx, 10, 1); // r10 = (r11 != 0 ? 1 : 0)
+    q_add(ctx, rc, rc, 10);
+    q_addi(ctx, rm, rm, 1);
+    q_bdnz(ctx, lp - ctx[5]);
+    q_patch_b(ctx, sk, ctx[5]);
+}

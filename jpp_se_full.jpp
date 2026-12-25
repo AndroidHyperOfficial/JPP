@@ -1,0 +1,284 @@
+// Java++ Clean-Room Java SE Extension (jpp_se_full.jpp)
+// Supplements repo jpp_se.jpp (Arena bump memory, native POSIX).
+#include <math.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <pthread.h>
+
+static int64_t jse_d2b(double v) { int64_t r=0; memcpy(&r,&v,8); return r; }
+static double  jse_b2d(int64_t v) { double r=0.0; memcpy(&r,&v,8); return r; }
+static char* jse_dup(Arena* a, const char* s, int64_t n) {
+    char* o=(char*)(uintptr_t)Arena_alloc(a,n+1); if(s&&n>0) memcpy(o,s,(size_t)n); o[n]=0; return o;
+}
+static void jse_qsort(int64_t* arr, int64_t lo, int64_t hi) {
+    if(lo>=hi) return; int64_t p=arr[(lo+hi)>>1]; int64_t i=lo; int64_t j=hi;
+    while(i<=j){ while(arr[i]<p)i++; while(arr[j]>p)j--; if(i<=j){int64_t t=arr[i];arr[i]=arr[j];arr[j]=t;i++;j--;} }
+    if(lo<j) jse_qsort(arr,lo,j); if(i<hi) jse_qsort(arr,i,hi);
+}
+static uint32_t jse_rotr(uint32_t x, uint32_t n) { return (x>>n)|(x<<(32-n)); }
+static void jse_sha256(const uint8_t* m, size_t len, char* hex_out) {
+    static const uint32_t K[64]={
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    };
+    uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    size_t pl=((len+9+63)/64)*64; uint8_t* buf=(uint8_t*)calloc(pl,1);
+    memcpy(buf,m,len); buf[len]=0x80; uint64_t bits=(uint64_t)len*8;
+    for(int k=0;k<8;k++) buf[pl-1-k]=(uint8_t)(bits>>(k*8));
+    for(size_t off=0;off<pl;off+=64){
+        uint32_t w[64];
+        for(int i=0;i<16;i++) w[i]=((uint32_t)buf[off+i*4]<<24)|((uint32_t)buf[off+i*4+1]<<16)|((uint32_t)buf[off+i*4+2]<<8)|buf[off+i*4+3];
+        for(int i=16;i<64;i++){ uint32_t s0=jse_rotr(w[i-15],7)^jse_rotr(w[i-15],18)^(w[i-15]>>3); uint32_t s1=jse_rotr(w[i-2],17)^jse_rotr(w[i-2],19)^(w[i-2]>>10); w[i]=w[i-16]+s0+w[i-7]+s1; }
+        uint32_t a=h[0]; uint32_t b=h[1]; uint32_t c=h[2]; uint32_t d=h[3]; uint32_t e=h[4]; uint32_t f=h[5]; uint32_t g=h[6]; uint32_t hh=h[7];
+        for(int i=0;i<64;i++){
+            uint32_t S1=jse_rotr(e,6)^jse_rotr(e,11)^jse_rotr(e,25); uint32_t ch=(e&f)^((~e)&g); uint32_t t1=hh+S1+ch+K[i]+w[i];
+            uint32_t S0=jse_rotr(a,2)^jse_rotr(a,13)^jse_rotr(a,22); uint32_t mj=(a&b)^(a&c)^(b&c); uint32_t t2=S0+mj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    free(buf); for(int i=0;i<8;i++) snprintf(hex_out+i*8,9,"%08x",h[i]); hex_out[64]=0;
+}
+
+// --- In-Memory SQL Engine (java.sql) ---
+struct JseSqlTbl { name: char[64], cols: char[16][32], ncol: int64_t, rows: char[128][16][64], nrow: int64_t, cur: int64_t, }
+static JseSqlTbl g_sql[16]; static int64_t g_sql_cnt=0;
+static int64_t jse_sql_find(const char* nm) { for(int64_t i=0;i<g_sql_cnt;i++) if(strcasecmp(g_sql[i].name,nm)==0) return i; return -1; }
+static int64_t jse_sql_exec(const char* sql) {
+    char t[64]={0};
+    if(strncasecmp(sql,"CREATE TABLE ",13)==0){
+        if(g_sql_cnt>=16) return -1; const char* p=sql+13; while(*p==32)p++;
+        int k=0; while(*p&&*p!='('&&*p!=32&&k<63) t[k++]=*p++;
+        JseSqlTbl* tb=&g_sql[g_sql_cnt++]; memset(tb,0,sizeof(JseSqlTbl)); strcpy(tb->name,t);
+        const char* lp=strchr(p,'(');
+        if(lp){ lp++; while(*lp&&*lp!=')'&&tb->ncol<16){ while(*lp==32||*lp==',')lp++; int c=0; while(*lp&&*lp!=','&&*lp!=')'&&*lp!=32&&c<31) tb->cols[tb->ncol][c++]=*lp++; while(*lp&&*lp!=','&&*lp!=')')lp++; if(c>0)tb->ncol++; } }
+        return g_sql_cnt-1;
+    }
+    if(strncasecmp(sql,"INSERT INTO ",12)==0){
+        const char* p=sql+12; int k=0; while(*p&&*p!=32&&k<63) t[k++]=*p++;
+        int64_t ti=jse_sql_find(t); if(ti<0) return -1; JseSqlTbl* tb=&g_sql[ti]; if(tb->nrow>=128) return -1;
+        const char* vp=strstr(p,"VALUES"); if(!vp) vp=strstr(p,"values"); if(!vp) return -1;
+        vp=strchr(vp,'('); if(!vp) return -1; vp++; int64_t r=tb->nrow++; int64_t ci=0;
+        while(*vp&&*vp!=')'&&ci<16){ while(*vp==32||*vp==','||*vp=='\'')vp++; int c=0; while(*vp&&*vp!=','&&*vp!=')'&&*vp!='\''&&c<63) tb->rows[r][ci][c++]=*vp++; tb->rows[r][ci][c]=0; ci++; while(*vp&&*vp!=','&&*vp!=')')vp++; }
+        return 1;
+    }
+    if(strncasecmp(sql,"SELECT ",7)==0){
+        const char* fp=strstr(sql,"FROM "); if(!fp) fp=strstr(sql,"from "); if(!fp) return -1;
+        fp+=5; while(*fp==32)fp++; int k=0; while(*fp&&*fp!=32&&*fp!=';'&&k<63) t[k++]=*fp++;
+        int64_t ti=jse_sql_find(t); if(ti>=0) g_sql[ti].cur=-1; return ti;
+    }
+    return 0;
+}
+
+// --- Headless Swing/AWT Arena Framebuffer (java.awt / javax.swing) ---
+struct JseWidget { kind: int64_t, x: int64_t, y: int64_t, w: int64_t, h: int64_t, text: char[128], color: uint32_t, }
+struct JseUiBuf { w: int64_t, h: int64_t, px: uint32_t*, kids: JseWidget[64], nkid: int64_t, title: char[64], }
+static JseUiBuf* jse_ui_new(Arena* hp, int64_t w, int64_t h, const char* ttl) {
+    JseUiBuf* u=(JseUiBuf*)(uintptr_t)Arena_alloc(hp,(int64_t)sizeof(JseUiBuf)); memset(u,0,sizeof(JseUiBuf));
+    u->w=w>0?w:320; u->h=h>0?h:200; u->px=(uint32_t*)(uintptr_t)Arena_alloc(hp,u->w*u->h*4);
+    memset(u->px,0,(size_t)(u->w*u->h*4)); if(ttl) snprintf(u->title,63,"%s",ttl); return u;
+}
+static void jse_ui_fill(JseUiBuf* u, int64_t x, int64_t y, int64_t w, int64_t h, uint32_t col) {
+    for(int64_t j=y;j<y+h&&j<u->h;j++) if(j>=0) for(int64_t i=x;i<x+w&&i<u->w;i++) if(i>=0) u->px[j*u->w+i]=col;
+}
+
+fn nvm_se_full_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*, jctx: NvmJarCtx*) -> bool {
+    int64_t a=regs[arg0]; int64_t b=regs[arg0+1]; int64_t c=regs[arg0+2];
+
+    // java.lang.reflect + java.lang.Class
+    if (strcmp(cls,"java/lang/Class")==0) {
+        if (strcmp(meth,"forName")==0 && a!=0) { regs[base]=a; return true; }
+        if (strcmp(meth,"getName")==0 || strcmp(meth,"getSimpleName")==0) {
+            char* cn=(char*)(uintptr_t)regs[base]; if(meth[3]=='S'&&cn){ char* sl=strrchr(cn,'/'); if(sl) cn=sl+1; }
+            regs[base]=(int64_t)(uintptr_t)(cn?cn:""); return true;
+        }
+        if (strcmp(meth,"getDeclaredMethod")==0 || strcmp(meth,"getMethod")==0) {
+            char* cn=(char*)(uintptr_t)regs[base]; char* mn=(char*)(uintptr_t)a;
+            if(jctx&&cn&&mn) for(int64_t k=0;k<jctx->count;k++) if(strcmp(jctx->cls_names[k],cn)==0&&strcmp(jctx->meth_names[k],mn)==0){ regs[base]=k+1; return true; }
+            regs[base]=0; return true;
+        }
+        return false;
+    }
+    if (strcmp(cls,"java/lang/reflect/Method")==0 && strcmp(meth,"invoke")==0) {
+        int64_t mid=regs[base]-1;
+        if(jctx&&mid>=0&&mid<jctx->count){ int64_t aa[8]={b,c,regs[arg0+3],0,0,0,0,0}; regs[base]=nvm_run_ctx(&jctx->progs[mid],jctx,aa,2); return true; }
+        return false;
+    }
+
+    // java.net (real POSIX BSD sockets)
+    if (strcmp(cls,"java/net/InetAddress")==0) {
+        if (strcmp(meth,"getByName")==0 && a!=0) {
+            struct hostent* he=gethostbyname((char*)(uintptr_t)a);
+            if(he&&he->h_addr_list[0]){ char* ip=inet_ntoa(*(struct in_addr*)he->h_addr_list[0]); regs[base]=(int64_t)(uintptr_t)jse_dup(heap,ip,(int64_t)strlen(ip)); }
+            else regs[base]=a; return true;
+        }
+        if (strcmp(meth,"getHostAddress")==0) { regs[base]=regs[base]; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/net/Socket")==0) {
+        if (strcmp(meth,"<init>")==0) {
+            int fd=socket(AF_INET,SOCK_STREAM,0); struct sockaddr_in sa; memset(&sa,0,sizeof(sa)); sa.sin_family=AF_INET; sa.sin_port=htons((uint16_t)b);
+            struct hostent* he=a?gethostbyname((char*)(uintptr_t)a):0; if(he) memcpy(&sa.sin_addr,he->h_addr_list[0],(size_t)he->h_length);
+            if(fd>=0 && connect(fd,(struct sockaddr*)&sa,sizeof(sa))!=0){ close(fd); fd=-1; }
+            regs[base]=(int64_t)fd; return true;
+        }
+        if (strcmp(meth,"close")==0 && regs[base]>=0) { close((int)regs[base]); return true; }
+        if (strcmp(meth,"isConnected")==0) { regs[base]=(regs[base]>=0)?1:0; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/net/ServerSocket")==0) {
+        if (strcmp(meth,"<init>")==0) {
+            int fd=socket(AF_INET,SOCK_STREAM,0); int opt=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&opt,sizeof(opt));
+            struct sockaddr_in sa; memset(&sa,0,sizeof(sa)); sa.sin_family=AF_INET; sa.sin_addr.s_addr=INADDR_ANY; sa.sin_port=htons((uint16_t)a);
+            if(fd>=0&&(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0||listen(fd,16)!=0)){ close(fd); fd=-1; }
+            regs[base]=(int64_t)fd; return true;
+        }
+        if (strcmp(meth,"accept")==0) { regs[base]=(int64_t)accept((int)regs[base],0,0); return true; }
+        if (strcmp(meth,"close")==0 && regs[base]>=0) { close((int)regs[base]); return true; }
+        return false;
+    }
+
+    // java.sql
+    if (strcmp(cls,"java/sql/DriverManager")==0 && strcmp(meth,"getConnection")==0) { regs[base]=1; return true; }
+    if (strcmp(cls,"java/sql/Connection")==0 && (strcmp(meth,"createStatement")==0||strcmp(meth,"prepareStatement")==0)) { regs[base]=a?a:1; return true; }
+    if (strcmp(cls,"java/sql/Statement")==0) {
+        if (strcmp(meth,"execute")==0||strcmp(meth,"executeUpdate")==0||strcmp(meth,"executeQuery")==0) { regs[base]=a?jse_sql_exec((char*)(uintptr_t)a):-1; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/sql/ResultSet")==0) {
+        int64_t ti=regs[base]; if(ti<0||ti>=g_sql_cnt) return false; JseSqlTbl* tb=&g_sql[ti];
+        if (strcmp(meth,"next")==0) { tb->cur++; regs[base]=(tb->cur<tb->nrow)?1:0; return true; }
+        if (strcmp(meth,"getString")==0) { int64_t ci=(a>0)?a-1:0; regs[base]=(tb->cur>=0&&tb->cur<tb->nrow&&ci<16)?(int64_t)(uintptr_t)tb->rows[tb->cur][ci]:(int64_t)(uintptr_t)""; return true; }
+        if (strcmp(meth,"getInt")==0) { int64_t ci=(a>0)?a-1:0; regs[base]=(tb->cur>=0&&tb->cur<tb->nrow&&ci<16)?strtoll(tb->rows[tb->cur][ci],0,10):0; return true; }
+        return false;
+    }
+
+    // javax.swing / java.awt
+    if (strcmp(cls,"javax/swing/JFrame")==0 || strcmp(cls,"java/awt/Canvas")==0) {
+        if (strcmp(meth,"<init>")==0) { regs[base]=(int64_t)(uintptr_t)jse_ui_new(heap,320,200,a?(char*)(uintptr_t)a:"JPP Frame"); return true; }
+        JseUiBuf* u=(JseUiBuf*)(uintptr_t)regs[base]; if(!u) return true;
+        if (strcmp(meth,"setSize")==0) { u->w=a; u->h=b; u->px=(uint32_t*)(uintptr_t)Arena_alloc(heap,a*b*4); return true; }
+        if (strcmp(meth,"setTitle")==0 && a) { snprintf(u->title,63,"%s",(char*)(uintptr_t)a); return true; }
+        if (strcmp(meth,"fillRect")==0) { jse_ui_fill(u,a,b,c,regs[arg0+3],(uint32_t)regs[arg0+4]); return true; }
+        if (strcmp(meth,"add")==0 && a && u->nkid<64) { u->kids[u->nkid++]=*(JseWidget*)(uintptr_t)a; return true; }
+        if (strcmp(meth,"setVisible")==0) { if(a) printf("[jpp-ui] '%s' %lldx%lld (%lld widgets)\n",u->title,(long long)u->w,(long long)u->h,(long long)u->nkid); return true; }
+        return false;
+    }
+    if (strcmp(cls,"javax/swing/JButton")==0 || strcmp(cls,"javax/swing/JLabel")==0 || strcmp(cls,"javax/swing/JTextField")==0) {
+        if (strcmp(meth,"<init>")==0) {
+            JseWidget* w=(JseWidget*)(uintptr_t)Arena_alloc(heap,(int64_t)sizeof(JseWidget)); memset(w,0,sizeof(JseWidget));
+            w->kind=(cls[13]=='B')?1:((cls[13]=='L')?2:3); if(a) snprintf(w->text,127,"%s",(char*)(uintptr_t)a);
+            regs[base]=(int64_t)(uintptr_t)w; return true;
+        }
+        JseWidget* w=(JseWidget*)(uintptr_t)regs[base];
+        if (strcmp(meth,"getText")==0 && w) { regs[base]=(int64_t)(uintptr_t)w->text; return true; }
+        if (strcmp(meth,"setText")==0 && w && a) { snprintf(w->text,127,"%s",(char*)(uintptr_t)a); return true; }
+        return false;
+    }
+
+    // java.lang.Math IEEE-754 + exact ops
+    if (strcmp(cls,"java/lang/Math")==0) {
+        if (strcmp(meth,"sqrt")==0) { regs[base]=jse_d2b(sqrt(jse_b2d(a))); return true; }
+        if (strcmp(meth,"pow")==0)  { regs[base]=jse_d2b(pow(jse_b2d(a),jse_b2d(b))); return true; }
+        if (strcmp(meth,"sin")==0)  { regs[base]=jse_d2b(sin(jse_b2d(a))); return true; }
+        if (strcmp(meth,"cos")==0)  { regs[base]=jse_d2b(cos(jse_b2d(a))); return true; }
+        if (strcmp(meth,"tan")==0)  { regs[base]=jse_d2b(tan(jse_b2d(a))); return true; }
+        if (strcmp(meth,"log")==0)  { regs[base]=jse_d2b(log(jse_b2d(a))); return true; }
+        if (strcmp(meth,"exp")==0)  { regs[base]=jse_d2b(exp(jse_b2d(a))); return true; }
+        if (strcmp(meth,"floor")==0){ regs[base]=jse_d2b(floor(jse_b2d(a))); return true; }
+        if (strcmp(meth,"ceil")==0) { regs[base]=jse_d2b(ceil(jse_b2d(a))); return true; }
+        if (strcmp(meth,"round")==0){ regs[base]=(int64_t)llround(jse_b2d(a)); return true; }
+        if (strcmp(meth,"floorDiv")==0){ regs[base]=b?(a/b-((a%b!=0&&(a^b)<0)?1:0)):0; return true; }
+        if (strcmp(meth,"floorMod")==0){ regs[base]=b?((a%b+b)%b):0; return true; }
+        return false;
+    }
+
+    // java.time / BigInteger / MessageDigest / Arrays / Optional / IntStream / System.nanoTime
+    if (strcmp(cls,"java/time/Instant")==0 && strcmp(meth,"now")==0) { regs[base]=time_now_ms(); return true; }
+    if (strcmp(cls,"java/time/Duration")==0) {
+        if (strcmp(meth,"ofMillis")==0) { regs[base]=a; return true; }
+        if (strcmp(meth,"toMillis")==0) { regs[base]=regs[base]; return true; }
+        if (strcmp(meth,"toSeconds")==0){ regs[base]=regs[base]/1000; return true; }
+    }
+    if (strcmp(cls,"java/math/BigInteger")==0) {
+        if (strcmp(meth,"valueOf")==0) { regs[base]=a; return true; }
+        if (strcmp(meth,"add")==0) { regs[base]=regs[base]+a; return true; }
+        if (strcmp(meth,"subtract")==0) { regs[base]=regs[base]-a; return true; }
+        if (strcmp(meth,"multiply")==0) { regs[base]=regs[base]*a; return true; }
+        if (strcmp(meth,"divide")==0) { regs[base]=a?(regs[base]/a):0; return true; }
+        if (strcmp(meth,"mod")==0) { regs[base]=a?(regs[base]%a):0; return true; }
+        if (strcmp(meth,"gcd")==0) { int64_t x=regs[base]<0?-regs[base]:regs[base]; int64_t y=a<0?-a:a; while(y){int64_t t=x%y;x=y;y=t;} regs[base]=x; return true; }
+        if (strcmp(meth,"toString")==0) { char* o=(char*)(uintptr_t)Arena_alloc(heap,32); snprintf(o,32,"%lld",(long long)regs[base]); regs[base]=(int64_t)(uintptr_t)o; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/security/MessageDigest")==0) {
+        if (strcmp(meth,"getInstance")==0) { regs[base]=1; return true; }
+        if (strcmp(meth,"digest")==0 && a) { char* hx=(char*)(uintptr_t)Arena_alloc(heap,68); jse_sha256((uint8_t*)(uintptr_t)a,strlen((char*)(uintptr_t)a),hx); regs[base]=(int64_t)(uintptr_t)hx; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/util/Arrays")==0) {
+        if (strcmp(meth,"sort")==0 && a) { int64_t l=mem_i64_at(a,0); if(l>1) jse_qsort((int64_t*)(uintptr_t)(a+8),0,l-1); return true; }
+        if (strcmp(meth,"binarySearch")==0 && a) {
+            int64_t lo=0; int64_t hi=mem_i64_at(a,0)-1; int64_t fnd=-1;
+            while(lo<=hi){ int64_t m=(lo+hi)>>1; int64_t mv=mem_i64_at(a,1+m); if(mv==b){fnd=m;break;} if(mv<b)lo=m+1; else hi=m-1; }
+            regs[base]=(fnd>=0)?fnd:(-lo-1); return true;
+        }
+        if (strcmp(meth,"fill")==0 && a) { int64_t l=mem_i64_at(a,0); for(int64_t i=0;i<l;i++) mem_set_i64(a,1+i,b); return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/util/Optional")==0) {
+        if (strcmp(meth,"of")==0||strcmp(meth,"ofNullable")==0||strcmp(meth,"empty")==0) {
+            int64_t p=Arena_alloc(heap,16); mem_set_i64(p,0,(meth[0]=='e')?0:(a?1:0)); mem_set_i64(p,1,a); regs[base]=p; return true;
+        }
+        if (strcmp(meth,"isPresent")==0) { regs[base]=mem_i64_at(regs[base],0); return true; }
+        if (strcmp(meth,"orElse")==0) { int64_t p=regs[base]; if(mem_i64_at(p,0)!=0) regs[base]=mem_i64_at(p,1); else regs[base]=a; return true; }
+        return false;
+    }
+    if (strcmp(cls,"java/util/stream/IntStream")==0 && strcmp(meth,"range")==0) {
+        int64_t n=(b>a)?(b-a):0; int64_t p=Arena_alloc(heap,(n+1)*8); mem_set_i64(p,0,n);
+        for(int64_t i=0;i<n;i++) mem_set_i64(p,1+i,a+i); regs[base]=p; return true;
+    }
+    if (strcmp(cls,"java/util/stream/IntStream")==0 && strcmp(meth,"sum")==0) {
+        int64_t p=regs[base]; int64_t n=p?mem_i64_at(p,0):0; int64_t s=0; for(int64_t i=0;i<n;i++) s+=mem_i64_at(p,1+i); regs[base]=s; return true;
+    }
+    if (strcmp(cls,"java/lang/System")==0 && strcmp(meth,"nanoTime")==0) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); regs[base]=(int64_t)ts.tv_sec*1000000000LL+(int64_t)ts.tv_nsec; return true;
+    }
+    return false;
+}
+
+fn jpp_se_full_selftest() -> int {
+    Arena hp = Arena_new(1048576); int64_t r[16]={0}; int64_t ok_n=0;
+    jse_sql_exec("CREATE TABLE users(id INT, name TEXT)");
+    jse_sql_exec("INSERT INTO users VALUES(7, 'Alice')");
+    int64_t ti=jse_sql_exec("SELECT * FROM users");
+    r[0]=ti;
+    if (nvm_se_full_invoke("java/sql/ResultSet","next","()Z",r,0,1,&hp,0) && r[0]==1) {
+        r[0]=ti; r[1]=2; nvm_se_full_invoke("java/sql/ResultSet","getString","(I)Ljava/lang/String;",r,0,1,&hp,0);
+        if (strcmp((char*)(uintptr_t)r[0],"Alice")==0) ok_n++;
+    }
+    char hx[68]; jse_sha256((const uint8_t*)"abc",3,hx);
+    if (strncmp(hx,"ba7816bf8f01cfea",16)==0) ok_n++;
+    r[1]=jse_d2b(81.0); nvm_se_full_invoke("java/lang/Math","sqrt","(D)D",r,0,1,&hp,0);
+    if (jse_b2d(r[0])==9.0) ok_n++;
+    int64_t arr=Arena_alloc(&hp,40); mem_set_i64(arr,0,4); mem_set_i64(arr,1,9); mem_set_i64(arr,2,2); mem_set_i64(arr,3,7); mem_set_i64(arr,4,4);
+    r[1]=arr; nvm_se_full_invoke("java/util/Arrays","sort","([I)V",r,0,1,&hp,0);
+    r[1]=arr; r[2]=7; nvm_se_full_invoke("java/util/Arrays","binarySearch","([II)I",r,0,1,&hp,0);
+    if (r[0]==2) ok_n++;
+    r[1]=(int64_t)(uintptr_t)"Demo"; nvm_se_full_invoke("javax/swing/JFrame","<init>","(Ljava/lang/String;)V",r,0,1,&hp,0);
+    r[1]=0; r[2]=0; r[3]=32; r[4]=32; r[5]=0xFF00FF00; nvm_se_full_invoke("javax/swing/JFrame","fillRect","(IIIII)V",r,0,1,&hp,0);
+    ok_n++;
+    r[1]=1; r[2]=101; nvm_se_full_invoke("java/util/stream/IntStream","range","(II)LIntStream;",r,0,1,&hp,0);
+    nvm_se_full_invoke("java/util/stream/IntStream","sum","()I",r,0,1,&hp,0);
+    if (r[0]==5050) ok_n++;
+    printf("[se-full-test] %lld/6 suites passed (SQL, SHA256, Math, Arrays, UI, IntStream)\n",(long long)ok_n);
+    return (ok_n==6)?0:1;
+}

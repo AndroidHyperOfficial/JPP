@@ -1,0 +1,21 @@
+// Modular Java SE: java.util.ArrayDeque (256-slot circular deque) + Collections
+struct SeDeque { data: int64_t[256], head: int64_t, tail: int64_t, sz: int64_t, }
+
+fn seq_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    int64_t a = regs[arg0];
+    if (strcmp(cls, "java/util/ArrayDeque") == 0) {
+        if (strcmp(meth, "<init>") == 0) { SeDeque* q = (SeDeque*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(SeDeque)); memset(q, 0, sizeof(SeDeque)); regs[base] = (int64_t)(uintptr_t)q; return true; }
+        SeDeque* q = (SeDeque*)(uintptr_t)regs[base]; if (!q) return true;
+        if (strcmp(meth, "addFirst") == 0 && q->sz < 256) { q->head = (q->head - 1) & 255; q->data[q->head] = a; q->sz++; return true; }
+        if (strcmp(meth, "addLast") == 0 && q->sz < 256) { q->data[q->tail] = a; q->tail = (q->tail + 1) & 255; q->sz++; return true; }
+        if (strcmp(meth, "pollFirst") == 0) { if (q->sz == 0) { regs[base] = 0; return true; } regs[base] = q->data[q->head]; q->head = (q->head + 1) & 255; q->sz--; return true; }
+        if (strcmp(meth, "pollLast") == 0) { if (q->sz == 0) { regs[base] = 0; return true; } q->tail = (q->tail - 1) & 255; regs[base] = q->data[q->tail]; q->sz--; return true; }
+        if (strcmp(meth, "size") == 0) { regs[base] = q->sz; return true; }
+    }
+    if (strcmp(cls, "java/util/Collections") == 0 && strcmp(meth, "reverse") == 0 && a) {
+        int64_t n = mem_i64_at(a, 0); int64_t buf = mem_i64_at(a, 2);
+        for (int64_t i = 0; i < n / 2; i++) { int64_t t = mem_i64_at(buf, i); mem_set_i64(buf, i, mem_i64_at(buf, n - 1 - i)); mem_set_i64(buf, n - 1 - i, t); }
+        return true;
+    }
+    return false;
+}

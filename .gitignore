@@ -1,11 +1,28 @@
-jpp
-_t_*
-*.out
+# Build and temporary artifacts
+jpp_new
+jpp_s3
+programbench
 *.o
-*.txt
-*.nvmc
-*.jar
+*.so
+*.a
+*.tmp
+build/
+
+# Benchmark and diagnostic scratch dirs
+.pb_work*
+.jpp_bm_*
+.pb_chk_*
+.jpp_diag_*
+.jpp_cat_*
+*.bak
+*.orig.bak
+*.pre_turbo.bak
+*.pre_x64.bak
+
+# OS and editor files
+.DS_Store
+*.swp
+*~
 *.apk
 *.idsig
-cache/
-build_apk/
+*.apk.idsig

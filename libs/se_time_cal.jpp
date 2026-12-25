@@ -1,0 +1,16 @@
+// Modular Java SE: java.time LocalDate, LocalTime, LocalDateTime, Calendar
+fn set_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    if (strcmp(cls, "java/time/LocalDate") == 0 || strcmp(cls, "java/time/LocalTime") == 0 || strcmp(cls, "java/util/Calendar") == 0) {
+        time_t now = time(0); struct tm tv; gmtime_r(&now, &tv);
+        if (strcmp(meth, "now") == 0 || strcmp(meth, "getInstance") == 0) {
+            char* o = (char*)(uintptr_t)Arena_alloc(heap, 32);
+            if (cls[15] == 'T') snprintf(o, 31, "%02d:%02d:%02d", tv.tm_hour, tv.tm_min, tv.tm_sec);
+            else snprintf(o, 31, "%04d-%02d-%02d", tv.tm_year + 1900, tv.tm_mon + 1, tv.tm_mday);
+            regs[base] = (int64_t)(uintptr_t)o; return true;
+        }
+        if (strcmp(meth, "getYear") == 0) { regs[base] = tv.tm_year + 1900; return true; }
+        if (strcmp(meth, "getMonthValue") == 0) { regs[base] = tv.tm_mon + 1; return true; }
+        if (strcmp(meth, "getDayOfMonth") == 0) { regs[base] = tv.tm_mday; return true; }
+    }
+    return false;
+}

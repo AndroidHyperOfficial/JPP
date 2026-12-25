@@ -1,0 +1,97 @@
+// Modular Java SE Wave 2: BitSet, PriorityQueue, Random (xorshift64*), Base64 (RFC 4648)
+struct SeBitSet { words: uint64_t[64], }
+struct SePq { data: int64_t[256], len: int64_t, }
+struct SeRand { state: uint64_t, }
+
+static void seb_pq_push(SePq* q, int64_t v) {
+    if (q->len >= 256) return;
+    int64_t i = q->len++; q->data[i] = v;
+    while (i > 0) {
+        int64_t p = (i - 1) >> 1;
+        if (q->data[p] <= q->data[i]) break;
+        int64_t t = q->data[p]; q->data[p] = q->data[i]; q->data[i] = t; i = p;
+    }
+}
+static int64_t seb_pq_pop(SePq* q) {
+    if (q->len <= 0) return 0;
+    int64_t top = q->data[0]; q->data[0] = q->data[--q->len]; int64_t i = 0;
+    while (1) {
+        int64_t l = i * 2 + 1; int64_t r = l + 1; int64_t sm = i;
+        if (l < q->len && q->data[l] < q->data[sm]) sm = l;
+        if (r < q->len && q->data[r] < q->data[sm]) sm = r;
+        if (sm == i) break;
+        int64_t t = q->data[i]; q->data[i] = q->data[sm]; q->data[sm] = t; i = sm;
+    }
+    return top;
+}
+static int64_t seb_b64_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62; if (c == '/') return 63; return -1;
+}
+
+fn seb_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    int64_t a = regs[arg0];
+    if (strcmp(cls, "java/util/BitSet") == 0) {
+        if (strcmp(meth, "<init>") == 0) { SeBitSet* b = (SeBitSet*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(SeBitSet)); memset(b, 0, sizeof(SeBitSet)); regs[base] = (int64_t)(uintptr_t)b; return true; }
+        SeBitSet* b = (SeBitSet*)(uintptr_t)regs[base]; if (!b || a < 0 || a >= 4096) return true;
+        if (strcmp(meth, "set") == 0) { b->words[a >> 6] |= (1ULL << (a & 63)); return true; }
+        if (strcmp(meth, "clear") == 0) { b->words[a >> 6] &= ~(1ULL << (a & 63)); return true; }
+        if (strcmp(meth, "flip") == 0) { b->words[a >> 6] ^= (1ULL << (a & 63)); return true; }
+        if (strcmp(meth, "get") == 0) { if ((b->words[a >> 6] >> (a & 63)) & 1ULL) regs[base] = 1; else regs[base] = 0; return true; }
+        if (strcmp(meth, "cardinality") == 0) { int64_t cnt = 0; for (int i = 0; i < 64; i++) cnt += (int64_t)__builtin_popcountll(b->words[i]); regs[base] = cnt; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/PriorityQueue") == 0) {
+        if (strcmp(meth, "<init>") == 0) { SePq* q = (SePq*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(SePq)); memset(q, 0, sizeof(SePq)); regs[base] = (int64_t)(uintptr_t)q; return true; }
+        SePq* q = (SePq*)(uintptr_t)regs[base]; if (!q) return true;
+        if (strcmp(meth, "add") == 0 || strcmp(meth, "offer") == 0) { seb_pq_push(q, a); regs[base] = 1; return true; }
+        if (strcmp(meth, "poll") == 0) { regs[base] = seb_pq_pop(q); return true; }
+        if (strcmp(meth, "peek") == 0) { if (q->len > 0) regs[base] = q->data[0]; else regs[base] = 0; return true; }
+        if (strcmp(meth, "size") == 0) { regs[base] = q->len; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/Random") == 0) {
+        if (strcmp(meth, "<init>") == 0) { SeRand* r = (SeRand*)(uintptr_t)Arena_alloc(heap, 8); if (a != 0) r->state = (uint64_t)a; else r->state = 0x9E3779B97F4A7C15ULL; regs[base] = (int64_t)(uintptr_t)r; return true; }
+        SeRand* r = (SeRand*)(uintptr_t)regs[base]; if (!r) return true;
+        if (strcmp(meth, "nextLong") == 0 || strcmp(meth, "nextInt") == 0) {
+            uint64_t x = r->state; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; r->state = x;
+            uint64_t v = x * 2685821657736338717ULL;
+            if (strcmp(meth, "nextInt") == 0 && a > 0) regs[base] = (int64_t)(v % (uint64_t)a);
+            else regs[base] = (int64_t)v;
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cls, "java/util/Base64") == 0 && a != 0) {
+        const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const char* s = (const char*)(uintptr_t)a; int64_t n = (int64_t)strlen(s);
+        if (strcmp(meth, "encodeToString") == 0) {
+            char* o = (char*)(uintptr_t)Arena_alloc(heap, ((n + 2) / 3) * 4 + 4); int64_t k = 0;
+            for (int64_t i = 0; i < n; i += 3) {
+                uint32_t v = ((uint32_t)(unsigned char)s[i]) << 16;
+                if (i + 1 < n) v |= ((uint32_t)(unsigned char)s[i + 1]) << 8;
+                if (i + 2 < n) v |= (uint32_t)(unsigned char)s[i + 2];
+                o[k++] = tbl[(v >> 18) & 63]; o[k++] = tbl[(v >> 12) & 63];
+                if (i + 1 < n) o[k++] = tbl[(v >> 6) & 63]; else o[k++] = '=';
+                if (i + 2 < n) o[k++] = tbl[v & 63]; else o[k++] = '=';
+            }
+            o[k] = 0; regs[base] = (int64_t)(uintptr_t)o; return true;
+        }
+        if (strcmp(meth, "decode") == 0) {
+            char* o = (char*)(uintptr_t)Arena_alloc(heap, n + 4); int64_t k = 0;
+            for (int64_t i = 0; i + 3 < n; i += 4) {
+                int64_t c0 = seb_b64_val(s[i]); int64_t c1 = seb_b64_val(s[i + 1]);
+                int64_t c2 = seb_b64_val(s[i + 2]); int64_t c3 = seb_b64_val(s[i + 3]);
+                if (c0 < 0 || c1 < 0) break;
+                uint32_t v = ((uint32_t)c0 << 18) | ((uint32_t)c1 << 12) | ((uint32_t)(c2 >= 0 ? c2 : 0) << 6) | (uint32_t)(c3 >= 0 ? c3 : 0);
+                o[k++] = (char)((v >> 16) & 255);
+                if (s[i + 2] != '=') o[k++] = (char)((v >> 8) & 255);
+                if (s[i + 3] != '=') o[k++] = (char)(v & 255);
+            }
+            o[k] = 0; regs[base] = (int64_t)(uintptr_t)o; return true;
+        }
+    }
+    return false;
+}

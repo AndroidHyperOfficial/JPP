@@ -1,0 +1,180 @@
+static int jpp_argc = 0;
+static char** jpp_argv = 0;
+// Java++ 1.0 Native Android / Android TV App (NativeActivity + ANativeWindow)
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <android/native_activity.h>
+#include <android/native_window.h>
+#include <android/input.h>
+#include <android/keycodes.h>
+#include <android/looper.h>
+#include <android/log.h>
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static ANativeWindow* g_win = 0;
+static AInputQueue* g_queue = 0;
+static volatile int g_running = 0;
+static int g_started = 0;
+static int g_box_x = 300;
+static int g_box_y = 200;
+static int g_theme = 0;
+static int g_frame = 0;
+
+// Tiny 5x7 font rows for crisp title text: J,A,V,+,1,.,0,N,D,R,O,I,T,space
+fn draw_rect(px: uint32_t*, w: int, h: int, stride: int, x0: int, y0: int, rw: int, rh: int, col: uint32_t) {
+    int xa = x0; if (xa < 0) xa = 0;
+    int ya = y0; if (ya < 0) ya = 0;
+    int xb = x0 + rw; if (xb > w) xb = w;
+    int yb = y0 + rh; if (yb > h) yb = h;
+    for (int y = ya; y < yb; y++) {
+        uint32_t* row = px + y * stride;
+        for (int x = xa; x < xb; x++) row[x] = col;
+    }
+}
+
+fn draw_glyph(px: uint32_t*, w: int, h: int, stride: int, gx: int, gy: int, sc: int, ch: int, col: uint32_t) {
+    uint8_t rows[7] = {0,0,0,0,0,0,0};
+    if (ch == 'J') { rows[0]=14; rows[1]=4; rows[2]=4; rows[3]=4; rows[4]=20; rows[5]=20; rows[6]=8; }
+    else if (ch == 'A') { rows[0]=14; rows[1]=17; rows[2]=17; rows[3]=31; rows[4]=17; rows[5]=17; rows[6]=17; }
+    else if (ch == 'V') { rows[0]=17; rows[1]=17; rows[2]=17; rows[3]=17; rows[4]=10; rows[5]=10; rows[6]=4; }
+    else if (ch == '+') { rows[0]=0; rows[1]=4; rows[2]=4; rows[3]=31; rows[4]=4; rows[5]=4; rows[6]=0; }
+    else if (ch == '1') { rows[0]=4; rows[1]=12; rows[2]=4; rows[3]=4; rows[4]=4; rows[5]=4; rows[6]=14; }
+    else if (ch == '.') { rows[0]=0; rows[1]=0; rows[2]=0; rows[3]=0; rows[4]=0; rows[5]=12; rows[6]=12; }
+    else if (ch == '0') { rows[0]=14; rows[1]=17; rows[2]=19; rows[3]=21; rows[4]=25; rows[5]=17; rows[6]=14; }
+    else if (ch == 'P') { rows[0]=30; rows[1]=17; rows[2]=17; rows[3]=30; rows[4]=16; rows[5]=16; rows[6]=16; }
+    for (int r = 0; r < 7; r++) {
+        for (int c = 0; c < 5; c++) {
+            if ((rows[r] & (1 << (4 - c))) != 0) draw_rect(px, w, h, stride, gx + c * sc, gy + r * sc, sc, sc, col);
+        }
+    }
+}
+
+fn render_frame(win: ANativeWindow*) {
+    ANativeWindow_Buffer buf;
+    if (ANativeWindow_lock(win, &buf, 0) != 0) return;
+    int w = buf.width; int h = buf.height; int st = buf.stride;
+    uint32_t* px = (uint32_t*)buf.bits;
+    uint32_t themes[4] = { 0xFFFFAA00, 0xFF55FF55, 0xFFFF55AA, 0xFF00CCFF }; // RGBA (ABGR little-endian)
+    uint32_t accent = themes[g_theme & 3];
+    int step = g_frame;
+
+    for (int y = 0; y < h; y++) {
+        uint32_t r = (uint32_t)((y * 40 / (h > 0 ? h : 1)) + ((step >> 1) & 31));
+        uint32_t g = (uint32_t)(16 + ((y * 24) / (h > 0 ? h : 1)));
+        uint32_t b = (uint32_t)(48 + ((y * 64) / (h > 0 ? h : 1)));
+        uint32_t bg = (uint32_t)0xFF000000 | (b << 16) | (g << 8) | r;
+        uint32_t* row = px + y * st;
+        for (int x = 0; x < w; x++) row[x] = bg;
+    }
+
+    // Center title "JAVA++ 1.0"
+    char* title = "JAVA++ 1.0";
+    int sc = (w > 1000) ? 10 : 6;
+    int tx = (w - 10 * 6 * sc) / 2;
+    int ty = h / 8;
+    for (int i = 0; title[i] != 0; i++) {
+        draw_glyph(px, w, h, st, tx + i * 6 * sc + 3, ty + 3, sc, (int)title[i], 0xFF000000);
+        draw_glyph(px, w, h, st, tx + i * 6 * sc, ty, sc, (int)title[i], accent);
+    }
+
+    // Interactive glowing square moved by TV D-Pad or touch
+    int bsz = (w > 1000) ? 110 : 72;
+    if (g_box_x < 0) g_box_x = 0;
+    if (g_box_y < 0) g_box_y = 0;
+    if (g_box_x > w - bsz) g_box_x = w - bsz;
+    if (g_box_y > h - bsz) g_box_y = h - bsz;
+    draw_rect(px, w, h, st, g_box_x - 6, g_box_y - 6, bsz + 12, bsz + 12, 0x44FFFFFF);
+    draw_rect(px, w, h, st, g_box_x, g_box_y, bsz, bsz, accent);
+    draw_rect(px, w, h, st, g_box_x + 12, g_box_y + 12, bsz - 24, bsz - 24, 0xFF101828);
+
+    // Animated bottom progress bar
+    int bw = (step * 8) % (w > 1 ? w : 1);
+    draw_rect(px, w, h, st, 0, h - 18, bw, 18, accent);
+
+    ANativeWindow_unlockAndPost(win);
+    g_frame++;
+}
+
+fn app_thread(arg: void*) -> void* {
+    (void)arg;
+    ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    AInputQueue* attached = 0;
+    while (g_running) {
+        pthread_mutex_lock(&g_lock);
+        AInputQueue* q = g_queue;
+        ANativeWindow* w = g_win;
+        pthread_mutex_unlock(&g_lock);
+
+        if (q != attached) {
+            if (attached) AInputQueue_detachLooper(attached);
+            if (q) AInputQueue_attachLooper(q, looper, 1, 0, 0);
+            attached = q;
+        }
+        int ident = ALooper_pollOnce(16, 0, 0, 0);
+        if (ident == 1 && attached) {
+            AInputEvent* ev = 0;
+            while (AInputQueue_getEvent(attached, &ev) >= 0) {
+                if (AInputQueue_preDispatchEvent(attached, ev)) continue;
+                int handled = 0;
+                int type = AInputEvent_getType(ev);
+                if (type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN) {
+                    int code = AKeyEvent_getKeyCode(ev);
+                    if (code == AKEYCODE_DPAD_LEFT)  { g_box_x -= 40; handled = 1; }
+                    else if (code == AKEYCODE_DPAD_RIGHT) { g_box_x += 40; handled = 1; }
+                    else if (code == AKEYCODE_DPAD_UP)    { g_box_y -= 40; handled = 1; }
+                    else if (code == AKEYCODE_DPAD_DOWN)  { g_box_y += 40; handled = 1; }
+                    else if (code == AKEYCODE_DPAD_CENTER || code == AKEYCODE_ENTER) { g_theme++; handled = 1; }
+                } else if (type == AINPUT_EVENT_TYPE_MOTION) {
+                    g_box_x = (int)AMotionEvent_getX(ev, 0) - 48;
+                    g_box_y = (int)AMotionEvent_getY(ev, 0) - 48;
+                    handled = 1;
+                }
+                AInputQueue_finishEvent(attached, ev, handled);
+            }
+        }
+        if (w) render_frame(w);
+    }
+    if (attached) AInputQueue_detachLooper(attached);
+    return 0;
+}
+
+fn on_win_created(act: ANativeActivity*, win: ANativeWindow*) {
+    (void)act;
+    ANativeWindow_setBuffersGeometry(win, 0, 0, WINDOW_FORMAT_RGBA_8888);
+    pthread_mutex_lock(&g_lock); g_win = win; pthread_mutex_unlock(&g_lock);
+}
+fn on_win_destroyed(act: ANativeActivity*, win: ANativeWindow*) {
+    (void)act; (void)win;
+    pthread_mutex_lock(&g_lock); g_win = 0; pthread_mutex_unlock(&g_lock);
+}
+fn on_q_created(act: ANativeActivity*, q: AInputQueue*) {
+    (void)act;
+    pthread_mutex_lock(&g_lock); g_queue = q; pthread_mutex_unlock(&g_lock);
+}
+fn on_q_destroyed(act: ANativeActivity*, q: AInputQueue*) {
+    (void)act; (void)q;
+    pthread_mutex_lock(&g_lock); g_queue = 0; pthread_mutex_unlock(&g_lock);
+}
+fn on_destroy(act: ANativeActivity*) {
+    (void)act; g_running = 0;
+}
+
+__attribute__((visibility("default")))
+fn ANativeActivity_onCreate(act: ANativeActivity*, saved: void*, saved_sz: size_t) {
+    (void)saved; (void)saved_sz;
+    act->callbacks->onNativeWindowCreated = on_win_created;
+    act->callbacks->onNativeWindowDestroyed = on_win_destroyed;
+    act->callbacks->onInputQueueCreated = on_q_created;
+    act->callbacks->onInputQueueDestroyed = on_q_destroyed;
+    act->callbacks->onDestroy = on_destroy;
+    __android_log_print(ANDROID_LOG_INFO, "JavaPP", "Java++ 1.0 NativeActivity started!");
+    if (!g_started) {
+        g_started = 1; g_running = 1;
+        pthread_t th; pthread_create(&th, 0, app_thread, 0); pthread_detach(th);
+    }
+}
+
+fn main() -> int { return 0; }

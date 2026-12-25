@@ -1,0 +1,79 @@
+// Modular Java SE: java.util legacy & modern extensions (libs/se_util_extra.jpp)
+struct SeProps { keys: char[128][64], vals: char[128][128], len: int64_t, }
+struct SeStrTok { buf: char[1024], delim: char[32], pos: int64_t, }
+
+static int64_t seu_adler32(const uint8_t* data, size_t n) {
+    uint32_t s1 = 1; uint32_t s2 = 0;
+    for (size_t i = 0; i < n; i++) { s1 = (s1 + data[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+    return (int64_t)((s2 << 16) | s1);
+}
+
+fn seu_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1];
+    if (strcmp(cls, "java/util/Properties") == 0 || strcmp(cls, "java/util/Hashtable") == 0) {
+        if (strcmp(meth, "<init>") == 0) { SeProps* p = (SeProps*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(SeProps)); memset(p, 0, sizeof(SeProps)); regs[base] = (int64_t)(uintptr_t)p; return true; }
+        SeProps* p = (SeProps*)(uintptr_t)regs[base]; if (!p) return true;
+        if ((strcmp(meth, "setProperty") == 0 || strcmp(meth, "put") == 0) && a && b) {
+            for (int64_t i = 0; i < p->len; i++) if (strcmp(p->keys[i], (char*)(uintptr_t)a) == 0) { snprintf(p->vals[i], 127, "%s", (char*)(uintptr_t)b); return true; }
+            if (p->len < 128) { snprintf(p->keys[p->len], 63, "%s", (char*)(uintptr_t)a); snprintf(p->vals[p->len], 127, "%s", (char*)(uintptr_t)b); p->len++; }
+            return true;
+        }
+        if (strcmp(meth, "getProperty") == 0 || strcmp(meth, "get") == 0) {
+            for (int64_t i = 0; i < p->len; i++) if (a && strcmp(p->keys[i], (char*)(uintptr_t)a) == 0) { regs[base] = (int64_t)(uintptr_t)p->vals[i]; return true; }
+            regs[base] = b ? b : (int64_t)(uintptr_t)""; return true;
+        }
+        if (strcmp(meth, "size") == 0) { regs[base] = p->len; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/StringTokenizer") == 0) {
+        if (strcmp(meth, "<init>") == 0) {
+            SeStrTok* t = (SeStrTok*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(SeStrTok)); memset(t, 0, sizeof(SeStrTok));
+            if (a) snprintf(t->buf, 1023, "%s", (char*)(uintptr_t)a);
+            snprintf(t->delim, 31, "%s", b ? (char*)(uintptr_t)b : " \t\n\r");
+            regs[base] = (int64_t)(uintptr_t)t; return true;
+        }
+        SeStrTok* t = (SeStrTok*)(uintptr_t)regs[base]; if (!t) return true;
+        if (strcmp(meth, "hasMoreTokens") == 0) {
+            int64_t k = t->pos; while (t->buf[k] && strchr(t->delim, t->buf[k])) k++;
+            regs[base] = t->buf[k] ? 1 : 0; return true;
+        }
+        if (strcmp(meth, "nextToken") == 0) {
+            while (t->buf[t->pos] && strchr(t->delim, t->buf[t->pos])) t->pos++;
+            int64_t st = t->pos; while (t->buf[t->pos] && !strchr(t->delim, t->buf[t->pos])) t->pos++;
+            int64_t ln = t->pos - st; char* o = (char*)(uintptr_t)Arena_alloc(heap, ln + 1);
+            memcpy(o, t->buf + st, (size_t)ln); o[ln] = 0; regs[base] = (int64_t)(uintptr_t)o; return true;
+        }
+        return false;
+    }
+    if (strcmp(cls, "java/util/UUID") == 0 && strcmp(meth, "randomUUID") == 0) {
+        uint8_t r[16] = {0}; FILE* f = fopen("/dev/urandom", "rb"); if (f) { fread(r, 1, 16, f); fclose(f); }
+        r[6] = (uint8_t)((r[6] & 0x0F) | 0x40); r[8] = (uint8_t)((r[8] & 0x3F) | 0x80);
+        char* out = (char*)(uintptr_t)Arena_alloc(heap, 40);
+        snprintf(out, 39, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15]);
+        regs[base] = (int64_t)(uintptr_t)out; return true;
+    }
+    if (strcmp(cls, "java/util/zip/Adler32") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = 1; return true; }
+        if (strcmp(meth, "update") == 0 && a) { regs[base] = seu_adler32((const uint8_t*)(uintptr_t)a, strlen((char*)(uintptr_t)a)); return true; }
+        if (strcmp(meth, "getValue") == 0) { regs[base] = regs[base]; return true; }
+        if (strcmp(meth, "reset") == 0) { regs[base] = 1; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/Date") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = time_now_ms(); return true; }
+        if (strcmp(meth, "getTime") == 0) { regs[base] = regs[base]; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/Locale") == 0 && strcmp(meth, "getDefault") == 0) { regs[base] = (int64_t)(uintptr_t)"en_US"; return true; }
+    if (strcmp(cls, "java/util/OptionalInt") == 0 || strcmp(cls, "java/util/OptionalLong") == 0) {
+        if (strcmp(meth, "of") == 0 || strcmp(meth, "empty") == 0) {
+            int64_t p = Arena_alloc(heap, 16); mem_set_i64(p, 0, (meth[0] == 'o') ? 1 : 0); mem_set_i64(p, 1, a); regs[base] = p; return true;
+        }
+        if (strcmp(meth, "isPresent") == 0) { regs[base] = mem_i64_at(regs[base], 0); return true; }
+        if (strcmp(meth, "getAsInt") == 0 || strcmp(meth, "getAsLong") == 0) { regs[base] = mem_i64_at(regs[base], 1); return true; }
+        if (strcmp(meth, "orElse") == 0) { int64_t p = regs[base]; if (mem_i64_at(p, 0) != 0) regs[base] = mem_i64_at(p, 1); else regs[base] = a; return true; }
+        return false;
+    }
+    return false;
+}

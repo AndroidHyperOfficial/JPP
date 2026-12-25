@@ -1,0 +1,13 @@
+// Auto-ported by java_se_porter.py
+@plugin math/FastOps
+@version 1.0
+@license LGPL-3.0-only
+
+@jpr math/FastOps.square (I)I
+@bc 00000102 00000202 02010112 00000141
+@end
+
+@jpr math/FastOps.add3 (III)I
+@bc 00000302 00010402 04030310 00020402 04030310 00000341
+@end
+

@@ -4,6 +4,10 @@ import jpp_native_backend;
 import jpp_arm32;
 import nativevm;
 import jpr_engine;
+import jpp_se_full;
+import jpp_se_all;
+import se_catalog_loader;
+import nativevm_turbo;
 import jpp_se;
 import jpp_x86;
 import jpp_ppc64;
@@ -280,7 +284,7 @@ struct CompilerState {
     var_types: char[512][64],
     var_ptrs: int[512],
     var_count: int,
-    imported_mods: char[64][128],
+    imported_mods: char[256][128],
     imported_count: int,
 }
 
@@ -330,7 +334,7 @@ impl CompilerState {
     }
 
     fn mark_imported(self, name: char*) {
-        if (self.imported_count < 64) {
+        if (self.imported_count < 256) {
             strncpy(self.imported_mods[self.imported_count++], name, 127);
         }
     }
@@ -359,6 +363,10 @@ impl CompilerState {
                     }
                     if (!mf) {
                         snprintf(mod_path, sizeof(mod_path), "libs/%s.jpp", mod_name);
+                        mf = fopen(mod_path, "rb");
+                    }
+                    if (!mf) {
+                        snprintf(mod_path, sizeof(mod_path), "%s.jpp", mod_name);
                         mf = fopen(mod_path, "rb");
                     }
                     if (mf) {
@@ -663,7 +671,7 @@ impl CompilerState {
                     else if (toks[scan].kind == TK_RPAREN) d--;
                     scan++;
                 }
-                if (scan < count && toks[scan].kind == TK_QMARK) { fprintf(out, "jpp_try("); }
+                if (scan < count && toks[scan].kind == TK_QMARK && scan + 1 < count && toks[scan + 1].kind == TK_SEMI) { fprintf(out, "jpp_try("); }
             }
 
             if (toks[i].kind == TK_IDENT && i + 3 < count && toks[i + 1].kind == TK_DOT && toks[i + 2].kind == TK_IDENT && toks[i + 3].kind == TK_LPAREN) {
@@ -837,8 +845,8 @@ fn compile_jpp_file(input_path: char*, output_bin: char*, target_arch: char*, ch
 
     char cmd[1024];
     if (check_only) snprintf(cmd, sizeof(cmd), "clang -fsyntax-only -Wno-everything \"%s\"", ir_file);
-    else if (strcmp(target_arch, "native") != 0) snprintf(cmd, sizeof(cmd), "clang -O3 -target %s-linux-gnu -Wno-everything -pthread \"%s\" -o \"%s\"", target_arch, ir_file, output_bin);
-    else snprintf(cmd, sizeof(cmd), "clang -O3 -Wno-everything -pthread \"%s\" -o \"%s\"", ir_file, output_bin);
+    else if (strcmp(target_arch, "native") != 0) snprintf(cmd, sizeof(cmd), "clang -O3 -target %s-linux-gnu -Wno-everything -pthread -lm \"%s\" -o \"%s\"", target_arch, ir_file, output_bin);
+    else snprintf(cmd, sizeof(cmd), "clang -O3 -Wno-everything -pthread -lm \"%s\" -o \"%s\"", ir_file, output_bin);
 
     int rc = system(cmd);
     remove(ir_file);
@@ -977,7 +985,12 @@ fn run_repl(void) {
 
 fn main(argc: int, argv: char**) -> int {
     if (argc < 2) {
-        printf("jpp 1.0 (NativeVM + Direct ELF64)\n");
+        printf("Java++ 2.0 (Unified NativeVM Engine)\n");
+        printf("  jpp <file.jpp> [-o out] [--arch armv7|arm64|x64|ppc32|m68k]\n");
+        printf("  jpp jar <app.jar>\n");
+        return 0;
+    }
+    if (0) {
         printf("  jpp native <file.jpp> [out] [--arch x64|arm64]\n");
         printf("  jpp jar <app.jar>\n");
         printf("  jpp jar2jpr <app.jar> [out.jpr]\n");
@@ -1010,6 +1023,9 @@ fn main(argc: int, argv: char**) -> int {
         return (int)nvm_jar2jpr(argv[2], out_jpr);
     }
     if (strcmp(argv[1], "plugins") == 0) { jpr_list_plugins(); return 0; }
+    if (strcmp(argv[1], "se-full-test") == 0) return jpp_se_full_selftest();
+    if (strcmp(argv[1], "se-all-test") == 0) return jpp_se_all_selftest();
+    if (strcmp(argv[1], "se-catalog-test") == 0) return jpp_se_catalog_selftest();
     if (strcmp(argv[1], "se-test") == 0) return (int)jpp_se_selftest_native();
     if (strcmp(argv[1], "se-bench") == 0) return (int)jpp_se_bench();
     if (strcmp(argv[1], "se-fast") == 0) return (int)jpp_se_fast_bench();
@@ -1091,9 +1107,17 @@ fn main(argc: int, argv: char**) -> int {
     char target_arch[64] = "native";
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) snprintf(out_path, sizeof(out_path), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) snprintf(target_arch, sizeof(target_arch), "%s", argv[++i]);
+        else if ((strcmp(argv[i], "--target") == 0 || strcmp(argv[i], "--arch") == 0) && i + 1 < argc) snprintf(target_arch, sizeof(target_arch), "%s", argv[++i]);
+    }
+    FILE* pf = fopen(argv[1], "rb");
+    bool need_c = false;
+    if (pf) {
+        char pr[4096]; size_t pn = fread(pr, 1, 4095, pf); pr[pn] = 0; fclose(pf);
+        if (strstr(pr, "#include") || strstr(pr, "jpp_std") || strstr(pr, "jpp_se_all") || strstr(pr, "printf")) need_c = true;
+    }
+    if (!need_c && native_compile_file(argv[1], out_path, target_arch)) {
+        return 0;
     }
     if (!compile_jpp_file(argv[1], out_path, target_arch, false, false)) return 1;
-    printf("built %s\n", out_path);
     return 0;
 }

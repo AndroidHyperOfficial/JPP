@@ -1,0 +1,44 @@
+// Modular Java SE: BigInteger modPow/pow/prime + FNV1a-64 digest (32-bit & 64-bit portable)
+static uint64_t sem_mulmod(uint64_t a, uint64_t b, uint64_t m) {
+    uint64_t res = 0; a %= m;
+    while (b > 0) {
+        if (b & 1u) { if (res >= m - a) res -= (m - a); else res += a; }
+        b >>= 1;
+        if (b > 0) { if (a >= m - a) a -= (m - a); else a += a; }
+    }
+    return res;
+}
+static int64_t sem_modpow(uint64_t b, uint64_t e, uint64_t m) {
+    if (m == 0) return 0;
+    uint64_t r = 1 % m; b %= m;
+    while (e > 0) {
+        if (e & 1u) r = sem_mulmod(r, b, m);
+        b = sem_mulmod(b, b, m);
+        e >>= 1;
+    }
+    return (int64_t)r;
+}
+static int64_t sem_is_prime(int64_t n) {
+    if (n < 2) return 0; if (n == 2 || n == 3) return 1; if ((n & 1) == 0 || (n % 3) == 0) return 0;
+    for (int64_t i = 5; i * i <= n; i += 6) if ((n % i) == 0 || (n % (i + 2)) == 0) return 0;
+    return 1;
+}
+
+fn sem_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1];
+    if (strcmp(cls, "java/math/BigInteger") == 0) {
+        if (strcmp(meth, "modPow") == 0) { regs[base] = sem_modpow((uint64_t)regs[base], (uint64_t)a, (uint64_t)b); return true; }
+        if (strcmp(meth, "pow") == 0) {
+            int64_t r = 1; int64_t x = regs[base]; int64_t e = a;
+            while (e > 0) { if (e & 1) r *= x; x *= x; e >>= 1; }
+            regs[base] = r; return true;
+        }
+        if (strcmp(meth, "isProbablePrime") == 0) { regs[base] = sem_is_prime(regs[base]); return true; }
+    }
+    if (strcmp(cls, "java/security/Digest64") == 0 && strcmp(meth, "fnv1a") == 0 && a) {
+        const unsigned char* s = (const unsigned char*)(uintptr_t)a; uint64_t h = 0xCBF29CE484222325ULL;
+        for (int64_t i = 0; s[i]; i++) { h ^= s[i]; h *= 0x100000001B3ULL; }
+        regs[base] = (int64_t)h; return true;
+    }
+    return false;
+}

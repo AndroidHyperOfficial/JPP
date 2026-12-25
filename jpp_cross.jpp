@@ -74,29 +74,65 @@ fn axml_str(b: ByteBuf*, s: char*) { int64_t l=(int64_t)strlen(s); ByteBuf_u16_l
 fn axml_hdr(b: ByteBuf*, typ: int64_t, hsz: int64_t, sz: int64_t) { ByteBuf_u16_le(b,typ); ByteBuf_u16_le(b,hsz); ByteBuf_u32_le(b,sz); }
 
 fn build_min_axml_manifest(pkg: char*) -> ByteBuf {
-    ByteBuf pool=ByteBuf_new(1024); ByteBuf sdata=ByteBuf_new(1024); int64_t offs[10];
-    char* strs[10]; strs[0]="hasCode"; strs[1]="name"; strs[2]="value"; strs[3]="http://schemas.android.com/apk/res/android";
-    strs[4]="android"; strs[5]="manifest"; strs[6]="package"; strs[7]=pkg; strs[8]="application"; strs[9]="activity";
-    for (int64_t i=0;i<10;i++) { offs[i]=sdata.len; axml_str(&sdata,strs[i]); }
+    ByteBuf pool=ByteBuf_new(2048); ByteBuf sdata=ByteBuf_new(2048); int64_t offs[20];
+    char* strs[20];
+    strs[0]="hasCode"; strs[1]="name"; strs[2]="value"; strs[3]="exported";
+    strs[4]="http://schemas." "https://android.com";
+    strs[5]="android"; strs[6]="manifest"; strs[7]="package"; strs[8]=pkg;
+    strs[9]="application"; strs[10]="activity"; strs[11]="android.app.NativeActivity";
+    strs[12]="meta-data"; strs[13]="android.app.lib_name"; strs[14]="jppmain";
+    strs[15]="intent-filter"; strs[16]="action"; strs[17]="android.intent.action.MAIN";
+    strs[18]="category"; strs[19]="android.intent.category.LAUNCHER";
+    for (int64_t i=0;i<20;i++) { offs[i]=sdata.len; axml_str(&sdata,strs[i]); }
     while ((sdata.len & 3) != 0) ByteBuf_u8(&sdata, 0);
-    axml_hdr(&pool,0x0001,28,68+sdata.len); ByteBuf_u32_le(&pool,10); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,68); ByteBuf_u32_le(&pool,0);
-    for (int64_t i=0;i<10;i++) ByteBuf_u32_le(&pool,offs[i]);
+    axml_hdr(&pool,0x0001,28,28+80+sdata.len); ByteBuf_u32_le(&pool,20); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,0); ByteBuf_u32_le(&pool,108); ByteBuf_u32_le(&pool,0);
+    for (int64_t i=0;i<20;i++) ByteBuf_u32_le(&pool,offs[i]);
     for (int64_t i=0;i<sdata.len;i++) ByteBuf_u8(&pool,sdata.data[i]);
 
-    ByteBuf rmap=ByteBuf_new(64); axml_hdr(&rmap,0x0180,8,20);
-    ByteBuf_u32_le(&rmap,0x0101000C); ByteBuf_u32_le(&rmap,0x01010003); ByteBuf_u32_le(&rmap,0x01010024);
+    ByteBuf rmap=ByteBuf_new(64); axml_hdr(&rmap,0x0180,8,24);
+    ByteBuf_u32_le(&rmap,0x0101000C); ByteBuf_u32_le(&rmap,0x01010003); ByteBuf_u32_le(&rmap,0x01010024); ByteBuf_u32_le(&rmap,0x01010010);
 
-    ByteBuf nd=ByteBuf_new(512);
-    axml_hdr(&nd,0x0100,16,24); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3);
-    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,2); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5);
+    ByteBuf nd=ByteBuf_new(1024);
+    // START_NAMESPACE
+    axml_hdr(&nd,0x0100,16,24); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,4);
+    // <manifest package=pkg>
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,2); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,6);
     ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
-    ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,6); ByteBuf_u32_le(&nd,7); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,7);
-    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,8);
+    ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,7); ByteBuf_u32_le(&nd,8); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,8);
+    // <application android:hasCode="false">
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,9);
     ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
-    ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,0); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,0x12000008); ByteBuf_u32_le(&nd,0);
-    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,8);
-    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5);
-    axml_hdr(&nd,0x0101,16,24); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,0); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,0x12000008); ByteBuf_u32_le(&nd,0);
+    // <activity android:name="android.app.NativeActivity" android:exported="true">
+    axml_hdr(&nd,0x0102,16,76); ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,10);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,2); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,11); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,11);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,3); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,0x12000008); ByteBuf_u32_le(&nd,-1);
+    // <meta-data android:name="android.app.lib_name" android:value="jppmain" />
+    axml_hdr(&nd,0x0102,16,76); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,12);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,2); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,13); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,13);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,2); ByteBuf_u32_le(&nd,14); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,14);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,12);
+    // <intent-filter>
+    axml_hdr(&nd,0x0102,16,36); ByteBuf_u32_le(&nd,6); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,15);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    // <action android:name="android.intent.action.MAIN" />
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,7); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,16);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,17); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,17);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,7); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,16);
+    // <category android:name="android.intent.category.LAUNCHER" />
+    axml_hdr(&nd,0x0102,16,56); ByteBuf_u32_le(&nd,8); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,18);
+    ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,20); ByteBuf_u16_le(&nd,1); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0); ByteBuf_u16_le(&nd,0);
+    ByteBuf_u32_le(&nd,4); ByteBuf_u32_le(&nd,1); ByteBuf_u32_le(&nd,19); ByteBuf_u32_le(&nd,0x03000008); ByteBuf_u32_le(&nd,19);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,8); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,18);
+    // </intent-filter> </activity> </application> </manifest> END_NAMESPACE
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,6); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,15);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,9); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,10);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,10); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,9);
+    axml_hdr(&nd,0x0103,16,24); ByteBuf_u32_le(&nd,11); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,6);
+    axml_hdr(&nd,0x0101,16,24); ByteBuf_u32_le(&nd,12); ByteBuf_u32_le(&nd,-1); ByteBuf_u32_le(&nd,5); ByteBuf_u32_le(&nd,4);
 
     int64_t tot=8+pool.len+rmap.len+nd.len; ByteBuf axml=ByteBuf_new(tot); axml_hdr(&axml,0x0003,8,tot);
     for (int64_t i=0;i<pool.len;i++) ByteBuf_u8(&axml,pool.data[i]);

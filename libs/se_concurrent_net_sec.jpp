@@ -1,0 +1,87 @@
+// Modular Java SE: concurrent, net URL coding, math BigDecimal, security, xml (libs/se_concurrent_net_sec.jpp)
+struct SeBigDec { val: int64_t, scale: int64_t, }
+
+static int64_t sec_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+fn sec_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1];
+    if (strcmp(cls, "java/util/concurrent/atomic/AtomicLong") == 0 || strcmp(cls, "java/util/concurrent/atomic/AtomicBoolean") == 0) {
+        if (strcmp(meth, "<init>") == 0) { int64_t p = Arena_alloc(heap, 8); mem_set_i64(p, 0, a); regs[base] = p; return true; }
+        int64_t* ptr = (int64_t*)(uintptr_t)regs[base]; if (!ptr) return true;
+        if (strcmp(meth, "get") == 0) { regs[base] = __atomic_load_n(ptr, __ATOMIC_SEQ_CST); return true; }
+        if (strcmp(meth, "set") == 0) { __atomic_store_n(ptr, a, __ATOMIC_SEQ_CST); return true; }
+        if (strcmp(meth, "incrementAndGet") == 0) { regs[base] = __atomic_add_fetch(ptr, 1, __ATOMIC_SEQ_CST); return true; }
+        if (strcmp(meth, "addAndGet") == 0) { regs[base] = __atomic_add_fetch(ptr, a, __ATOMIC_SEQ_CST); return true; }
+        if (strcmp(meth, "compareAndSet") == 0) { int64_t exp = a; regs[base] = __atomic_compare_exchange_n(ptr, &exp, b, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/util/concurrent/locks/ReentrantLock") == 0) {
+        if (strcmp(meth, "<init>") == 0) { pthread_mutex_t* m = (pthread_mutex_t*)(uintptr_t)Arena_alloc(heap, (int64_t)sizeof(pthread_mutex_t)); pthread_mutex_init(m, 0); regs[base] = (int64_t)(uintptr_t)m; return true; }
+        pthread_mutex_t* m = (pthread_mutex_t*)(uintptr_t)regs[base]; if (!m) return true;
+        if (strcmp(meth, "lock") == 0) { pthread_mutex_lock(m); return true; }
+        if (strcmp(meth, "unlock") == 0) { pthread_mutex_unlock(m); return true; }
+        if (strcmp(meth, "tryLock") == 0) { regs[base] = (pthread_mutex_trylock(m) == 0) ? 1 : 0; return true; }
+        return false;
+    }
+    if (strcmp(cls, "java/net/URLEncoder") == 0 && strcmp(meth, "encode") == 0 && a) {
+        const char* s = (const char*)(uintptr_t)a; char* o = (char*)(uintptr_t)Arena_alloc(heap, (int64_t)strlen(s) * 3 + 4);
+        int64_t k = 0; const char* hx = "0123456789ABCDEF";
+        for (int64_t i = 0; s[i]; i++) {
+            unsigned char ch = (unsigned char)s[i];
+            if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') o[k++] = (char)ch;
+            else { o[k++] = '%'; o[k++] = hx[ch >> 4]; o[k++] = hx[ch & 15]; }
+        }
+        o[k] = 0; regs[base] = (int64_t)(uintptr_t)o; return true;
+    }
+    if (strcmp(cls, "java/net/URLDecoder") == 0 && strcmp(meth, "decode") == 0 && a) {
+        const char* s = (const char*)(uintptr_t)a; char* o = (char*)(uintptr_t)Arena_alloc(heap, (int64_t)strlen(s) + 2);
+        int64_t k = 0;
+        for (int64_t i = 0; s[i]; i++) {
+            if (s[i] == '+') o[k++] = ' ';
+            else if (s[i] == '%' && s[i + 1] && s[i + 2] && sec_hex(s[i + 1]) >= 0 && sec_hex(s[i + 2]) >= 0) {
+                o[k++] = (char)((sec_hex(s[i + 1]) << 4) | sec_hex(s[i + 2])); i += 2;
+            } else o[k++] = s[i];
+        }
+        o[k] = 0; regs[base] = (int64_t)(uintptr_t)o; return true;
+    }
+    if (strcmp(cls, "java/security/SecureRandom") == 0) {
+        if (strcmp(meth, "<init>") == 0) { regs[base] = 1; return true; }
+        if (strcmp(meth, "nextInt") == 0 || strcmp(meth, "nextLong") == 0) {
+            int64_t v = 0; FILE* f = fopen("/dev/urandom", "rb"); if (f) { fread(&v, 1, 8, f); fclose(f); }
+            if (strcmp(meth, "nextInt") == 0 && a > 0) { uint64_t uv = (uint64_t)v; regs[base] = (int64_t)(uv % (uint64_t)a); }
+            else regs[base] = v;
+            return true;
+        }
+        return false;
+    }
+    if (strcmp(cls, "java/math/BigDecimal") == 0) {
+        if (strcmp(meth, "valueOf") == 0) {
+            SeBigDec* d = (SeBigDec*)(uintptr_t)Arena_alloc(heap, 16); d->val = a; d->scale = b; regs[base] = (int64_t)(uintptr_t)d; return true;
+        }
+        SeBigDec* d1 = (SeBigDec*)(uintptr_t)regs[base]; SeBigDec* d2 = (SeBigDec*)(uintptr_t)a;
+        if ((strcmp(meth, "add") == 0 || strcmp(meth, "subtract") == 0) && d1 && d2) {
+            int64_t sc = (d1->scale > d2->scale) ? d1->scale : d2->scale;
+            int64_t v1 = d1->val; int64_t v2 = d2->val;
+            for (int64_t k = d1->scale; k < sc; k++) v1 *= 10;
+            for (int64_t k = d2->scale; k < sc; k++) v2 *= 10;
+            SeBigDec* o = (SeBigDec*)(uintptr_t)Arena_alloc(heap, 16);
+            o->val = (meth[0] == 'a') ? (v1 + v2) : (v1 - v2); o->scale = sc; regs[base] = (int64_t)(uintptr_t)o; return true;
+        }
+        if (strcmp(meth, "unscaledValue") == 0 && d1) { regs[base] = d1->val; return true; }
+        return false;
+    }
+    if (strcmp(cls, "javax/xml/parsers/XmlSimple") == 0 && strcmp(meth, "getTag") == 0 && a && b) {
+        char open_t[68]; char close_t[68];
+        snprintf(open_t, 67, "<%s>", (char*)(uintptr_t)b); snprintf(close_t, 67, "</%s>", (char*)(uintptr_t)b);
+        char* p1 = strstr((char*)(uintptr_t)a, open_t); if (!p1) { regs[base] = (int64_t)(uintptr_t)""; return true; }
+        p1 += strlen(open_t); char* p2 = strstr(p1, close_t); if (!p2) { regs[base] = (int64_t)(uintptr_t)""; return true; }
+        int64_t ln = (int64_t)(p2 - p1); char* out = (char*)(uintptr_t)Arena_alloc(heap, ln + 1);
+        memcpy(out, p1, (size_t)ln); out[ln] = 0; regs[base] = (int64_t)(uintptr_t)out; return true;
+    }
+    return false;
+}

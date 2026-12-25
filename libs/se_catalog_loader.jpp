@@ -1,0 +1,70 @@
+// O(log N) Lazy Class Catalog Loader (libs/se_catalog_loader.jpp)
+// Loads ported plugins/se_ported/**/*.jpr on demand (zero startup bloat, Arena bump only).
+struct SeCatState { ready: bool, blob: uint8_t*, sz: int64_t, count: int64_t, loaded_n: int64_t, }
+static SeCatState g_secat = { false, 0, 0, 0, 0 };
+
+static uint64_t secat_fnv1a64(const char* s) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (int64_t i = 0; s[i]; i++) { h ^= (unsigned char)s[i]; h *= 0x100000001B3ULL; }
+    return h;
+}
+static uint32_t secat_u32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t secat_u64(const uint8_t* p) {
+    return (uint64_t)secat_u32(p) | ((uint64_t)secat_u32(p + 4) << 32);
+}
+
+fn secat_init() {
+    if (g_secat.ready) return;
+    g_secat.ready = true;
+    FILE* f = fopen("libs/se_catalog.bin", "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz < 16) { fclose(f); return; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)sz);
+    fread(buf, 1, (size_t)sz, f); fclose(f);
+    if (memcmp(buf, "JCAT", 4) != 0) { free(buf); return; }
+    g_secat.blob = buf; g_secat.sz = (int64_t)sz; g_secat.count = (int64_t)secat_u32(buf + 8);
+}
+
+fn secat_try_load(cls: char*, meth: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    secat_init();
+    if (!g_secat.blob || g_secat.count <= 0 || !cls) return false;
+    uint64_t h = secat_fnv1a64(cls);
+    int64_t lo = 0; int64_t hi = g_secat.count - 1; int64_t rec_base = 16; int64_t str_base = 16 + g_secat.count * 16;
+    while (lo <= hi) {
+        int64_t mid = (lo + hi) >> 1;
+        uint64_t mh = secat_u64(g_secat.blob + rec_base + mid * 16);
+        if (mh == h) {
+            int64_t k = mid;
+            while (k > 0 && secat_u64(g_secat.blob + rec_base + (k - 1) * 16) == h) k--;
+            while (k < g_secat.count && secat_u64(g_secat.blob + rec_base + k * 16) == h) {
+                uint32_t off = secat_u32(g_secat.blob + rec_base + k * 16 + 8);
+                char* e_cls = (char*)(g_secat.blob + str_base + off);
+                if (strcmp(e_cls, cls) == 0) {
+                    char* jpr_path = e_cls + strlen(e_cls) + 1;
+                    int64_t loaded = jpr_load_file(jpr_path);
+                    g_secat.loaded_n += loaded;
+                    if (loaded > 0) return jpr_try_invoke(cls, meth, regs, base, arg0, heap);
+                    return false;
+                }
+                k++;
+            }
+            return false;
+        }
+        if (mh < h) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+}
+
+fn jpp_se_catalog_selftest() -> int {
+    Arena hp = Arena_new(1048576); int64_t r[16] = {0}; int64_t ok = 0;
+    // Lazy-loads math/FastOps from libs/se_catalog.bin -> JITs real @bc -> executes!
+    r[1] = 12;
+    if (secat_try_load("math/FastOps", "square", r, 0, 1, &hp) && r[0] == 144) ok++;
+    r[1] = 10; r[2] = 20; r[3] = 30;
+    if (jpr_try_invoke("math/FastOps", "add3", r, 0, 1, &hp) && r[0] == 60) ok++;
+    printf("[se-catalog-test] %lld/2 passed (O(log N) lazy .jpr load + JIT: 12^2=144, 10+20+30=60)\n", (long long)ok);
+    return (ok == 2) ? 0 : 1;
+}
