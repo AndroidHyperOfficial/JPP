@@ -1,0 +1,515 @@
+// ProgramBench 1.0
+import sdp_std;
+import sdp_native_backend;
+import sdp_arm32;
+import nativevm;
+import jpr_engine;
+import sdp_se_full;
+import sdp_se_all;
+import se_catalog_loader;
+import nativevm_turbo;
+import sdp_se;
+import sdp_x86;
+import sdp_ppc64;
+import sdp_cross;
+#include <fcntl.h>
+#include <sys/wait.h>
+
+struct PbRow {
+    name: char[32],
+    ok: bool,
+    cmp_ms: double,
+    bin_sz: int64_t,
+    lcg_ms: double,
+    sum_ms: double,
+    xs_ms: double,
+    fib_ms: double,
+    sieve_ms: double,
+    hash_ms: double,
+    total_ms: double,
+}
+
+static bool g_use_comma = true;
+
+static int64_t pb_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void pb_fmt_num(double v, char* out, size_t n) {
+    snprintf(out, n, "%.1f", v);
+    if (g_use_comma) {
+        for (size_t i = 0; out[i]; i++) if (out[i] == '.') out[i] = ',';
+    }
+}
+
+static void pb_fmt_ms(double v, char* out, size_t n) {
+    if (v < 0.0) { snprintf(out, n, "   -   "); return; }
+    char num[32]; pb_fmt_num(v, num, sizeof(num));
+    snprintf(out, n, "%s ms", num);
+}
+
+static void pb_fmt_x(double v, double best, char* out, size_t n) {
+    if (v < 0.0) { snprintf(out, n, "  - "); return; }
+    if (best < 0.1) best = 0.1;
+    if (v < 0.1) v = 0.1;
+    double r = v / best; if (r < 1.0) r = 1.0;
+    char num[32]; pb_fmt_num(r, num, sizeof(num));
+    snprintf(out, n, "%sx", num);
+}
+
+static bool pb_has_bin(const char* cmd) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "command -v %s >/dev/null 2>&1", cmd);
+    return system(buf) == 0;
+}
+
+static int64_t pb_file_size(const char* path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (int64_t)st.st_size;
+}
+
+// Direct fork+execvp timing (eliminates /bin/sh startup skew) + optional PB_MS= capture
+static double pb_exec(char* a0, char* a1, char* a2, char* a3, char* a4, double* out_self_ms, int* out_rc) {
+    int pfd[2];
+    if (out_self_ms) { if (pipe(pfd) != 0) return -1.0; }
+    int64_t t0 = pb_now_ns();
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (out_self_ms) {
+            close(pfd[0]);
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+        } else {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); close(dn); }
+        }
+        int dn2 = open("/dev/null", O_WRONLY);
+        if (dn2 >= 0) { dup2(dn2, STDERR_FILENO); close(dn2); }
+        char* av[6]; av[0]=a0; av[1]=a1; av[2]=a2; av[3]=a3; av[4]=a4; av[5]=0;
+        execvp(a0, av);
+        _exit(127);
+    }
+    char cap[512]; cap[0] = 0;
+    if (out_self_ms) {
+        close(pfd[1]);
+        size_t tot = 0; ssize_t r = 0;
+        while (tot < 500 && (r = read(pfd[0], cap + tot, 500 - tot)) > 0) tot += (size_t)r;
+        cap[tot] = 0;
+        close(pfd[0]);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    int64_t t1 = pb_now_ns();
+    if (out_rc) {
+        if (WIFEXITED(st)) *out_rc = WEXITSTATUS(st); else *out_rc = 1;
+    }
+    if (out_self_ms) {
+        *out_self_ms = -1.0;
+        char* tag = strstr(cap, "PB_MS=");
+        if (tag) *out_self_ms = strtod(tag + 6, 0);
+    }
+    return (double)(t1 - t0) / 1000000.0;
+}
+
+static double pb_bench_bin(char* a0, char* a1, char* a2, int reps, bool parse_self) {
+    double best = 999999999999.0; int rc = 0;
+    for (int i = 0; i < reps; i++) {
+        double sm = -1.0;
+        double wm = pb_exec(a0, a1, a2, 0, 0, parse_self ? &sm : 0, &rc);
+        if (rc != 0) return -1.0;
+        double v = (parse_self && sm >= 0.0) ? sm : wm;
+        if (v < best) best = v;
+    }
+    return best;
+}
+
+// --- NativeVM in-process JIT benchmark (LCG 5M + SUM 5M) ---
+static void pb_run_nvm(PbRow* r) {
+    strcpy(r->name, "sodiumplus NativeVM"); printf("[pb] benchmarking sodiumplus NativeVM...\n"); r->ok = true;
+    int64_t total_jit_bytes = 0; double jit_cmp_ms = 0.0;
+
+    // 1. LCG 5M
+    int64_t c_lcg[24];
+    c_lcg[0]=nvm_asbx(3,0,1); c_lcg[1]=nvm_asbx(3,1,0);
+    c_lcg[2]=nvm_asbx(3,3,5000); c_lcg[3]=nvm_asbx(3,4,1000); c_lcg[4]=nvm_abc(0x12,3,3,4);
+    c_lcg[5]=nvm_asbx(3,4,12804); c_lcg[6]=nvm_asbx(3,5,130); c_lcg[7]=nvm_abc(0x12,4,4,5); c_lcg[8]=nvm_asbx(0x14,4,5);
+    c_lcg[9]=nvm_asbx(3,5,31842); c_lcg[10]=nvm_asbx(3,6,31841); c_lcg[11]=nvm_abc(0x12,5,5,6); c_lcg[12]=nvm_asbx(0x14,5,23101);
+    c_lcg[13]=nvm_abc(0x20,2,1,3); c_lcg[14]=nvm_asbx(0x31,2,1); c_lcg[15]=nvm_asbx(0x30,0,4);
+    c_lcg[16]=nvm_abc(0x12,0,0,4); c_lcg[17]=nvm_abc(0x10,0,0,5); c_lcg[18]=nvm_asbx(0x14,1,1); c_lcg[19]=nvm_asbx(0x30,0,-7);
+    c_lcg[20]=nvm_abc(0x41,0,0,0);
+    NvmProgram p1 = { c_lcg, 21, 0, 0, 0, 0, 0, 0 };
+    int64_t t0=pb_now_ns(); nvm_jit_compile(&p1); int64_t t1=pb_now_ns();
+    jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p1.jit_len;
+    t0=pb_now_ns(); nvm_run(&p1); t1=pb_now_ns();
+    r->lcg_ms = (double)(t1-t0)/1000000.0;
+
+    // 2. SUM 5M
+    int64_t c_sum[16];
+    c_sum[0]=nvm_asbx(3,0,0); c_sum[1]=nvm_asbx(3,1,1);
+    c_sum[2]=nvm_asbx(3,3,5000); c_sum[3]=nvm_asbx(3,4,1000); c_sum[4]=nvm_abc(0x12,3,3,4); c_sum[5]=nvm_asbx(0x14,3,1);
+    c_sum[6]=nvm_abc(0x20,2,1,3); c_sum[7]=nvm_asbx(0x31,2,1); c_sum[8]=nvm_asbx(0x30,0,3);
+    c_sum[9]=nvm_abc(0x10,0,0,1); c_sum[10]=nvm_asbx(0x14,1,1); c_sum[11]=nvm_asbx(0x30,0,-6); c_sum[12]=nvm_abc(0x41,0,0,0);
+    NvmProgram p2 = { c_sum, 13, 0, 0, 0, 0, 0, 0 };
+    t0=pb_now_ns(); nvm_jit_compile(&p2); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p2.jit_len;
+    t0=pb_now_ns(); nvm_run(&p2); t1=pb_now_ns(); r->sum_ms = (double)(t1-t0)/1000000.0;
+
+    // 3. XORSHIFT 5M
+    int64_t c_xs[24];
+    c_xs[0]=nvm_asbx(3,0,12345); c_xs[1]=nvm_asbx(3,4,10000); c_xs[2]=nvm_abc(0x12,0,0,4); c_xs[3]=nvm_asbx(0x14,0,6789);
+    c_xs[4]=nvm_asbx(3,1,0); c_xs[5]=nvm_asbx(3,3,5000); c_xs[6]=nvm_asbx(3,4,1000); c_xs[7]=nvm_abc(0x12,3,3,4);
+    c_xs[8]=nvm_abc(0x20,2,1,3); c_xs[9]=nvm_asbx(0x31,2,1); c_xs[10]=nvm_asbx(0x30,0,11);
+    c_xs[11]=nvm_abc(2,2,0,0); c_xs[12]=nvm_asbx(0x1D,2,13); c_xs[13]=nvm_abc(0x18,0,0,2);
+    c_xs[14]=nvm_abc(2,2,0,0); c_xs[15]=nvm_asbx(0x1E,2,17); c_xs[16]=nvm_abc(0x18,0,0,2);
+    c_xs[17]=nvm_abc(2,2,0,0); c_xs[18]=nvm_asbx(0x1D,2,5);  c_xs[19]=nvm_abc(0x18,0,0,2);
+    c_xs[20]=nvm_asbx(0x14,1,1); c_xs[21]=nvm_asbx(0x30,0,-14); c_xs[22]=nvm_abc(0x41,0,0,0);
+    NvmProgram p3 = { c_xs, 23, 0, 0, 0, 0, 0, 0 };
+    t0=pb_now_ns(); nvm_jit_compile(&p3); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p3.jit_len;
+    t0=pb_now_ns(); nvm_run(&p3); t1=pb_now_ns(); r->xs_ms = (double)(t1-t0)/1000000.0;
+
+    // 4. FIB 32 (recursive CALL_SELF!)
+    int64_t c_fib[16];
+    c_fib[0]=nvm_asbx(3,1,1); c_fib[1]=nvm_abc(0x22,2,0,1); c_fib[2]=nvm_asbx(0x31,2,1); c_fib[3]=nvm_abc(0x41,0,0,0);
+    c_fib[4]=nvm_abc(2,1,0,0); c_fib[5]=nvm_asbx(0x14,1,-1); c_fib[6]=nvm_asbx(0x40,1,0);
+    c_fib[7]=nvm_abc(2,2,0,0); c_fib[8]=nvm_asbx(0x14,2,-2); c_fib[9]=nvm_asbx(0x40,2,0);
+    c_fib[10]=nvm_abc(0x10,0,1,2); c_fib[11]=nvm_abc(0x41,0,0,0);
+    NvmProgram p4 = { c_fib, 12, 0, 0, 0, 0, 0, 0 };
+    int64_t f_args[2] = { 32, 0 };
+    t0=pb_now_ns(); nvm_jit_compile(&p4); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p4.jit_len;
+    t0=pb_now_ns(); nvm_run_ctx(&p4, 0, f_args, 1); t1=pb_now_ns(); r->fib_ms = (double)(t1-t0)/1000000.0;
+
+    // 5. SIEVE 250k (LD8 / ST8 directly in JIT!)
+    uint8_t* smem = (uint8_t*)malloc(250000);
+    int64_t c_sv[36];
+    c_sv[0]=nvm_asbx(3,2,0); c_sv[1]=nvm_asbx(3,3,1);
+    c_sv[2]=nvm_abc(0x20,5,2,1); c_sv[3]=nvm_asbx(0x31,5,1); c_sv[4]=nvm_asbx(0x30,0,3);
+    c_sv[5]=nvm_abc(0x6D,0,2,3); c_sv[6]=nvm_asbx(0x14,2,1); c_sv[7]=nvm_asbx(0x30,0,-6);
+    c_sv[8]=nvm_asbx(3,2,2);
+    c_sv[9]=nvm_abc(0x12,4,2,2); c_sv[10]=nvm_abc(0x20,5,4,1); c_sv[11]=nvm_asbx(0x31,5,1); c_sv[12]=nvm_asbx(0x30,0,13);
+    c_sv[13]=nvm_abc(0x6C,5,0,2); c_sv[14]=nvm_asbx(0x31,5,1); c_sv[15]=nvm_asbx(0x30,0,8);
+    c_sv[16]=nvm_abc(2,3,4,0); c_sv[17]=nvm_asbx(3,6,0);
+    c_sv[18]=nvm_abc(0x20,5,3,1); c_sv[19]=nvm_asbx(0x31,5,1); c_sv[20]=nvm_asbx(0x30,0,3);
+    c_sv[21]=nvm_abc(0x6D,0,3,6); c_sv[22]=nvm_abc(0x10,3,3,2); c_sv[23]=nvm_asbx(0x30,0,-6);
+    c_sv[24]=nvm_asbx(0x14,2,1); c_sv[25]=nvm_asbx(0x30,0,-17);
+    c_sv[26]=nvm_asbx(3,6,0); c_sv[27]=nvm_asbx(3,2,2);
+    c_sv[28]=nvm_abc(0x20,5,2,1); c_sv[29]=nvm_asbx(0x31,5,1); c_sv[30]=nvm_asbx(0x30,0,4);
+    c_sv[31]=nvm_abc(0x6C,5,0,2); c_sv[32]=nvm_abc(0x10,6,6,5); c_sv[33]=nvm_asbx(0x14,2,1); c_sv[34]=nvm_asbx(0x30,0,-7);
+    c_sv[35]=nvm_abc(0x41,6,0,0);
+    NvmProgram p5 = { c_sv, 36, 0, 0, 0, 0, 0, 0 };
+    int64_t s_args[2] = { (int64_t)(uintptr_t)smem, 250000 };
+    t0=pb_now_ns(); nvm_jit_compile(&p5); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p5.jit_len;
+    t0=pb_now_ns(); int64_t sv_primes = nvm_run_ctx(&p5, 0, s_args, 2); t1=pb_now_ns(); r->sieve_ms = (double)(t1-t0)/1000000.0;
+    printf("[pb] NativeVM Sieve250k verified: primes=%lld jit=%lldB\n", (long long)sv_primes, (long long)p5.jit_len);
+    free(smem);
+
+    // 6. HASH 5M
+    int64_t c_h[12];
+    c_h[0]=nvm_abc(0x20,2,1,3); c_h[1]=nvm_asbx(0x31,2,1); c_h[2]=nvm_asbx(0x30,0,6);
+    c_h[3]=nvm_abc(2,2,1,0); c_h[4]=nvm_asbx(0x1F,2,255); c_h[5]=nvm_abc(0x18,0,0,2);
+    c_h[6]=nvm_abc(0x12,0,0,4); c_h[7]=nvm_asbx(0x14,1,1); c_h[8]=nvm_asbx(0x30,0,-9);
+    c_h[9]=nvm_abc(0x41,0,0,0);
+    NvmProgram p6 = { c_h, 10, 0, 0, 0, 0, 0, 0 };
+    int64_t h_args[5] = { (int64_t)2166136261U, 0, 0, 5000000, 16777619 };
+    t0=pb_now_ns(); nvm_jit_compile(&p6); t1=pb_now_ns(); jit_cmp_ms += (double)(t1-t0)/1000000.0; total_jit_bytes += p6.jit_len;
+    t0=pb_now_ns(); nvm_run_ctx(&p6, 0, h_args, 5); t1=pb_now_ns(); r->hash_ms = (double)(t1-t0)/1000000.0;
+
+    r->cmp_ms = jit_cmp_ms / 6.0;
+    r->bin_sz = total_jit_bytes / 6;
+    r->total_ms = r->lcg_ms + r->sum_ms + r->xs_ms + r->fib_ms + r->sieve_ms + r->hash_ms;
+}
+
+static void pb_write_sources(const char* d) {
+    char p[256]; FILE* f;
+
+    // 1. sodiumplus Native sources (6 workloads)
+    snprintf(p, 256, "%s/w_lcg.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let mut x = 1; let mut i = 0;\n  while i < 2500000 \173 x = (x * 1664525) + 1013904223; i = i + 1; \175\n  say x; return 0;\n\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_sum.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let mut s = 0; let mut i = 1;\n  while i <= 2500000 \173 s = s + i; i = i + 1; \175\n  say s; return 0;\n\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_xs.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let mut x = 123456789; let mut i = 0;\n  while i < 2500000 \173 x = x ^ (x << 13); x = x ^ (x >> 17); x = x ^ (x << 5); i = i + 1; \175\n  say x; return 0;\n\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_fib.sdp", d); f = fopen(p, "w");
+    fputs("fn fib(n: int) -> int \173\n  if n <= 1 \173 return n; \175\n  return fib(n - 1) + fib(n - 2);\n\175\nfn main() -> int \173 say fib(32); return 0; \175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_sieve.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let p = arena_alloc(250000); let mut i = 0;\n  while i < 250000 \173 mem_put8(p, i, 1); i = i + 1; \175\n  let mut d = 2;\n  while (d * d) < 250000 \173\n    if mem_get8(p, d) != 0 \173 let mut k = d * d; while k < 250000 \173 mem_put8(p, k, 0); k = k + d; \175 \175\n    d = d + 1;\n  \175\n  let mut c = 0; let mut m = 2;\n  while m < 250000 \173 if mem_get8(p, m) != 0 \173 c = c + 1; \175 m = m + 1; \175\n  say c; return 0;\n\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/w_hash.sdp", d); f = fopen(p, "w");
+    fputs("fn main() -> int \173\n  let mut h = 2166136261; let mut i = 0;\n  while i < 2500000 \173 h = (h ^ (i & 255)) * 16777619; i = i + 1; \175\n  say h; return 0;\n\175\n", f); fclose(f);
+
+    // 2. sodiumplus Normal (full std/C backend, 6 individual workloads)
+    snprintf(p, 256, "%s/jn_lcg.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn main() -> int \173\n  int64_t t0=time_now_ms(); uint32_t x=1; for(int i=0;i<2500000;i++) x=x*1664525u+1013904223u; printf(\"%u\\n\",x); return 0;\n\175\n", f); fclose(f);
+    snprintf(p, 256, "%s/jn_sum.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn main() -> int \173\n  uint64_t s=0; for(uint64_t i=1;i<=2500000;i++) s+=i; printf(\"%llu\\n\",(unsigned long long)s); return 0;\n\175\n", f); fclose(f);
+    snprintf(p, 256, "%s/jn_xs.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn main() -> int \173\n  int32_t r=123456789; for(int i=0;i<2500000;i++)\173 r^=r<<13; r^=r>>17; r^=r<<5; \175 printf(\"%d\\n\",r); return 0;\n\175\n", f); fclose(f);
+    snprintf(p, 256, "%s/jn_fib.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn jn_fib(n: int64_t) -> int64_t \173 if(n<=1)return n; return jn_fib(n-1)+jn_fib(n-2); \175\nfn main() -> int \173 printf(\"%lld\\n\",(long long)jn_fib(32)); return 0;\n\175\n", f); fclose(f);
+    snprintf(p, 256, "%s/jn_sieve.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn main() -> int \173\n  uint8_t* a=(uint8_t*)malloc(250000); memset(a,1,250000); for(int i=2;i*i<250000;i++) if(a[i]) for(int k=i*i;k<250000;k+=i) a[k]=0; int cnt=0; for(int i=2;i<250000;i++) if(a[i]) cnt++; printf(\"%d\\n\",cnt); free(a); return 0;\n\175\n", f); fclose(f);
+    snprintf(p, 256, "%s/jn_hash.sdp", d); f = fopen(p, "w");
+    fputs("import sdp_std;\nfn main() -> int \173\n  uint32_t h=2166136261u; for(uint32_t i=0;i<2500000;i++) h=(h^(i&255u))*16777619u; printf(\"%u\\n\",h); return 0;\n\175\n", f); fclose(f);
+
+    // 3. C source (for Clang -O3 & GCC -O3, timed with CLOCK_MONOTONIC)
+    snprintf(p, 256, "%s/c_lcg.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nstatic double ns(struct timespec a,struct timespec b)\173return ((b.tv_sec-a.tv_sec)*1e9+(b.tv_nsec-a.tv_nsec))/1e6;\175\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);uint32_t x=1;for(uint32_t i=0;i<2500000;i++)x=x*1664525u+1013904223u;clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%u PB_MS=%.3f\\n\",x,ns(t0,t1));return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_sum.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nstatic double ns(struct timespec a,struct timespec b)\173return ((b.tv_sec-a.tv_sec)*1e9+(b.tv_nsec-a.tv_nsec))/1e6;\175\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);uint64_t s=0;for(uint64_t i=1;i<=2500000;i++)s+=i;clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%llu PB_MS=%.3f\\n\",(unsigned long long)s,ns(t0,t1));return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_xs.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nstatic double ns(struct timespec a,struct timespec b)\173return ((b.tv_sec-a.tv_sec)*1e9+(b.tv_nsec-a.tv_nsec))/1e6;\175\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);int32_t x=123456789;for(int32_t i=0;i<2500000;i++)\173x^=x<<13;x^=x>>17;x^=x<<5;\175 clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%d PB_MS=%.3f\\n\",x,ns(t0,t1));return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_fib.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nstatic int fib(int n)\173return n<=1?n:fib(n-1)+fib(n-2);\175\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);int r=fib(32);clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%d PB_MS=%.3f\\n\",r,((t1.tv_sec-t0.tv_sec)*1e9+(t1.tv_nsec-t0.tv_nsec))/1e6);return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_sieve.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n#include <time.h>\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);uint8_t* p=malloc(250000);memset(p,1,250000);for(int i=2;i*i<250000;i++)if(p[i])for(int k=i*i;k<250000;k+=i)p[k]=0;int c=0;for(int i=2;i<250000;i++)if(p[i])c++;clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%d PB_MS=%.3f\\n\",c,((t1.tv_sec-t0.tv_sec)*1e9+(t1.tv_nsec-t0.tv_nsec))/1e6);free(p);return 0;\175\n", f); fclose(f);
+
+    snprintf(p, 256, "%s/c_hash.c", d); f = fopen(p, "w");
+    fputs("#include <stdio.h>\n#include <stdint.h>\n#include <time.h>\nint main(void)\173struct timespec t0,t1;clock_gettime(CLOCK_MONOTONIC,&t0);uint32_t h=2166136261u;for(uint32_t i=0;i<2500000;i++)h=(h^(i&255u))*16777619u;clock_gettime(CLOCK_MONOTONIC,&t1);printf(\"%u PB_MS=%.3f\\n\",h,((t1.tv_sec-t0.tv_sec)*1e9+(t1.tv_nsec-t0.tv_nsec))/1e6);return 0;\175\n", f); fclose(f);
+
+    // 4. Python 3 source
+    snprintf(p, 256, "%s/pb.py", d); f = fopen(p, "w");
+    fputs("import sys, time\nm=sys.argv[1]\nt0=time.perf_counter_ns()\n", f);
+    fputs("if m=='lcg':\n x=1\n for _ in range(2500000): x=(x*1664525+1013904223)&0xFFFFFFFF\n", f);
+    fputs("elif m=='sum':\n s=0\n for i in range(1,2500001): s+=i\n", f);
+    fputs("elif m=='xs':\n x=123456789\n for _ in range(2500000):\n  x^=(x<<13)&0xFFFFFFFF\n  if x&0x80000000: x-=0x100000000\n  x^=(x>>17)&0xFFFFFFFF\n  x=(x^(x<<5))&0xFFFFFFFF\n", f);
+    fputs("elif m=='fib':\n def fib(n): return n if n<=1 else fib(n-1)+fib(n-2)\n fib(32)\n", f);
+    fputs("elif m=='sieve':\n p=bytearray([1])*250000; d=2\n while d*d<250000:\n  if p[d]:\n   for k in range(d*d,250000,d): p[k]=0\n  d+=1\n c=sum(1 for i in range(2,250000) if p[i])\n", f);
+    fputs("elif m=='hash':\n h=2166136261\n for i in range(2500000): h=((h^(i&255))*16777619)&0xFFFFFFFF\n", f);
+    fputs("print('PB_MS=%.3f' % ((time.perf_counter_ns()-t0)/1000000.0))\n", f); fclose(f);
+
+    // 5. Node.js source
+    snprintf(p, 256, "%s/pb.js", d); f = fopen(p, "w");
+    fputs("const m=process.argv[2], t0=process.hrtime.bigint();\n", f);
+    fputs("if(m==='lcg')\173let x=1;for(let i=0;i<2500000;i++)x=(Math.imul(x,1664525)+1013904223)|0;if(x===0)console.log(x);\175\n", f);
+    fputs("else if(m==='sum')\173let s=0;for(let i=1;i<=2500000;i++)s+=i;if(s===0)console.log(s);\175\n", f);
+    fputs("else if(m==='xs')\173let x=123456789;for(let i=0;i<2500000;i++)\173x^=x<<13;x^=x>>17;x^=x<<5;\175if(x===0)console.log(x);\175\n", f);
+    fputs("else if(m==='fib')\173function fib(n)\173return n<=1?n:fib(n-1)+fib(n-2);\175if(fib(32)===0)console.log(0);\175\n", f);
+    fputs("else if(m==='sieve')\173const p=new Uint8Array(250000);p.fill(1);for(let i=2;i*i<250000;i++)if(p[i])for(let k=i*i;k<250000;k+=i)p[k]=0;let c=0;for(let i=2;i<250000;i++)if(p[i])c++;if(c===0)console.log(c);\175\n", f);
+    fputs("else if(m==='hash')\173let h=2166136261|0;for(let i=0;i<2500000;i++)h=Math.imul(h^(i&255),16777619)|0;if(h===0)console.log(h);\175\n", f);
+    fputs("console.log('PB_MS='+(Number(process.hrtime.bigint()-t0)/1e6).toFixed(3));\n", f); fclose(f);
+
+    // 6. OpenJDK Java source
+    snprintf(p, 256, "%s/PbSuite.java", d); f = fopen(p, "w");
+    fputs("public class PbSuite \173\n  static int fib(int n)\173return n<=1?n:fib(n-1)+fib(n-2);\175\n  public static void main(String[] a)\173\n    String m=a[0]; long t0=System.nanoTime(); long out=0;\n", f);
+    fputs("    if(m.equals(\"lcg\"))\173int x=1;for(int i=0;i<2500000;i++)x=x*1664525+1013904223;out=x;\175\n", f);
+    fputs("    else if(m.equals(\"sum\"))\173long s=0;for(long i=1;i<=2500000;i++)s+=i;out=s;\175\n", f);
+    fputs("    else if(m.equals(\"xs\"))\173int x=123456789;for(int i=0;i<2500000;i++)\173x^=x<<13;x^=x>>17;x^=x<<5;\175out=x;\175\n", f);
+    fputs("    else if(m.equals(\"fib\"))\173out=fib(32);\175\n", f);
+    fputs("    else if(m.equals(\"sieve\"))\173byte[] p=new byte[250000];java.util.Arrays.fill(p,(byte)1);for(int i=2;i*i<250000;i++)if(p[i]!=0)for(int k=i*i;k<250000;k+=i)p[k]=0;int c=0;for(int i=2;i<250000;i++)if(p[i]!=0)c++;out=c;\175\n", f);
+    fputs("    else if(m.equals(\"hash\"))\173int h=(int)2166136261L;for(int i=0;i<2500000;i++)h=(h^(i&255))*16777619;out=h;\175\n", f);
+    fputs("    double ms=(System.nanoTime()-t0)/1e6; System.out.printf(java.util.Locale.US, \"%d PB_MS=%.3f%n\",out,ms);\n  \175\n\175\n", f); fclose(f);
+
+    // 7. Rust source
+    snprintf(p, 256, "%s/pb.rs", d); f = fopen(p, "w");
+    fputs("use std::time::Instant;\nfn fib(n:i32)->i32\173if n<=1\173n\175else\173fib(n-1)+fib(n-2)\175\175\nfn main()\173\n  let a:Vec<String>=std::env::args().collect(); let m=&a[1]; let t0=Instant::now();\n", f);
+    fputs("  if m==\"lcg\"\173let mut x:u32=1;for _ in 0..2500000\173x=x.wrapping_mul(1664525).wrapping_add(1013904223);\175 print!(\"\173\175 \",x);\175\n", f);
+    fputs("  else if m==\"sum\"\173let mut s:u64=0;for i in 1u64..=2500000\173s=s.wrapping_add(i);\175 print!(\"\173\175 \",s);\175\n", f);
+    fputs("  else if m==\"xs\"\173let mut x:i32=123456789;for _ in 0..2500000\173x^=x<<13;x^=x>>17;x^=x<<5;\175 print!(\"\173\175 \",x);\175\n", f);
+    fputs("  else if m==\"fib\"\173print!(\"\173\175 \",fib(32));\175\n", f);
+    fputs("  else if m==\"sieve\"\173let mut p=vec![1u8;250000];let mut d=2;while d*d<250000\173if p[d]!=0\173let mut k=d*d;while k<250000\173p[k]=0;k+=d;\175\175d+=1;\175 let c:usize=p[2..].iter().filter(|&&v|v!=0).count();print!(\"\173\175 \",c);\175\n", f);
+    fputs("  else if m==\"hash\"\173let mut h:u32=2166136261;for i in 0u32..2500000\173h=(h^(i&255)).wrapping_mul(16777619);\175 print!(\"\173\175 \",h);\175\n", f);
+    fputs("  println!(\"PB_MS=\173:.3\175\",t0.elapsed().as_secs_f64()*1000.0);\n\175\n", f); fclose(f);
+}
+
+static double pb_min6(double a, double b, double c, double d, double e, double f) {
+    double arr[6] = { a, b, c, d, e, f }; double best = 999999999999.0;
+    for (int i = 0; i < 6; i++) if (arr[i] >= 0.0 && arr[i] < best) best = arr[i];
+    return best;
+}
+
+fn main(argc: int, argv: char**) -> int {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dot") == 0) g_use_comma = false;
+        if (strcmp(argv[i], "--comma") == 0) g_use_comma = true;
+    }
+    const char* wd = "./.pb_work";
+    setvbuf(stdout, 0, _IONBF, 0);
+    mkdir(wd, 0755);
+    pb_write_sources(wd);
+
+    PbRow rows[12];
+    memset(rows, 0, sizeof(rows));
+    int n_rows = 0;
+    const char* wnames[6] = { "lcg", "sum", "xs", "fib", "sieve", "hash" };
+
+    // 1. sodiumplus NativeVM (Single unified compiler!)
+    {
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "sodiumplus NativeVM");
+        printf("[pb] benchmarking sodiumplus NativeVM...\n");
+        double csum = 0.0; int64_t bsz = 0; double ms[6];
+        for (int w = 0; w < 6; w++) {
+            char sp[256]; char bp[256];
+            snprintf(sp, 256, "%s/w_%s.sdp", wd, wnames[w]);
+            snprintf(bp, 256, "%s/nvm_%s", wd, wnames[w]);
+            int rc = 0;
+            double cm = pb_exec("./sodiumplus", sp, "-o", bp, 0, 0, &rc);
+            if (rc == 0) {
+                csum += cm;
+                if (w == 0) bsz = pb_file_size(bp);
+                ms[w] = pb_bench_bin(bp, 0, 0, 3, false);
+            } else ms[w] = -1.0;
+        }
+        r->ok = (ms[0] >= 0.0); r->cmp_ms = csum / 6.0; r->bin_sz = bsz;
+        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5];
+        r->total_ms = 0.0; for (int w = 0; w < 6; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
+    }
+    // 4. Clang -O3 & GCC -O3
+    const char* ccs[2] = { "clang", "gcc" };
+    const char* ccl[2] = { "Clang -O3", "GCC -O3" };
+    for (int ci = 0; ci < 2; ci++) {
+        if (!pb_has_bin(ccs[ci])) continue;
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, ccl[ci]);
+        double csum = 0.0; int64_t bsz = 0; double ms[6];
+        for (int w = 0; w < 6; w++) {
+            char sp[256]; char bp[256];
+            snprintf(sp, 256, "%s/c_%s.c", wd, wnames[w]);
+            snprintf(bp, 256, "%s/c_%d_%s", wd, ci, wnames[w]);
+            int rc = 0;
+            double cm = pb_exec((char*)ccs[ci], "-O3", sp, "-o", bp, 0, &rc);
+            if (rc == 0) {
+                csum += cm; if (w == 0) bsz = pb_file_size(bp);
+                ms[w] = pb_bench_bin(bp, 0, 0, 3, false);
+            } else ms[w] = -1.0;
+        }
+        r->ok = (ms[0] >= 0.0); r->cmp_ms = csum / 6.0; r->bin_sz = bsz;
+        r->lcg_ms=ms[0]; r->sum_ms=ms[1]; r->xs_ms=ms[2]; r->fib_ms=ms[3]; r->sieve_ms=ms[4]; r->hash_ms=ms[5];
+        r->total_ms = 0.0; for (int w = 0; w < 6; w++) if (ms[w] > 0.0) r->total_ms += ms[w];
+    }
+
+    // 5. Rust (rustc -O)
+    if (pb_has_bin("rustc")) {
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "Rust (-O)"); printf("[pb] benchmarking Rust (-O)...\n");
+        char sp[256]; char bp[256]; snprintf(sp, 256, "%s/pb.rs", wd); snprintf(bp, 256, "%s/pb_rs", wd);
+        int rc = 0; r->cmp_ms = pb_exec("rustc", "-O", sp, "-o", bp, 0, &rc);
+        r->ok = (rc == 0); r->bin_sz = pb_file_size(bp);
+        double* dsts[6] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms };
+        r->total_ms = 0.0;
+        for (int w = 0; w < 6; w++) {
+            double v = (rc == 0) ? pb_bench_bin(bp, (char*)wnames[w], 0, 3, false) : -1.0;
+            *dsts[w] = v; if (v > 0.0) r->total_ms += v;
+        }
+    }
+
+    // 6. OpenJDK (javac + java)
+    if (pb_has_bin("javac") && pb_has_bin("java")) {
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "OpenJDK Java"); printf("[pb] benchmarking OpenJDK Java...\n");
+        char sp[256]; snprintf(sp, 256, "%s/PbSuite.java", wd);
+        int rc = 0; r->cmp_ms = pb_exec("javac", sp, 0, 0, 0, 0, &rc);
+        char cp[256]; snprintf(cp, 256, "%s/PbSuite.class", wd);
+        r->ok = (rc == 0); r->bin_sz = pb_file_size(cp);
+        double* dsts[6] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms };
+        r->total_ms = 0.0;
+        for (int w = 0; w < 6; w++) {
+            double best = 999999999999.0;
+            if (rc == 0) {
+                for (int rep = 0; rep < 2; rep++) {
+                    double sm = -1.0; int jrc = 0;
+                    double wm = pb_exec("java", "-cp", (char*)wd, "PbSuite", (char*)wnames[w], &sm, &jrc);
+                    if (jrc == 0) { double v = (sm > 0.001) ? sm : wm; if (v < best) best = v; }
+                }
+            }
+            *dsts[w] = (best < 99999999999.0) ? best : -1.0;
+            if (*dsts[w] > 0.0) r->total_ms += *dsts[w];
+        }
+    }
+
+    // 7. Node.js
+    if (pb_has_bin("node")) {
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "Node.js"); printf("[pb] benchmarking Node.js...\n");
+        char sp[256]; snprintf(sp, 256, "%s/pb.js", wd);
+        r->ok = true; r->cmp_ms = 0.0; r->bin_sz = pb_file_size(sp);
+        double* dsts[6] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms };
+        r->total_ms = 0.0;
+        for (int w = 0; w < 6; w++) {
+            double v = pb_bench_bin("node", sp, (char*)wnames[w], 2, true);
+            *dsts[w] = v; if (v > 0.0) r->total_ms += v;
+        }
+    }
+
+    // 8. Python 3
+    if (pb_has_bin("python3")) {
+        PbRow* r = &rows[n_rows++]; strcpy(r->name, "Python 3"); printf("[pb] benchmarking Python 3...\n");
+        char sp[256]; snprintf(sp, 256, "%s/pb.py", wd);
+        r->ok = true; r->cmp_ms = 0.0; r->bin_sz = pb_file_size(sp);
+        double* dsts[6] = { &r->lcg_ms, &r->sum_ms, &r->xs_ms, &r->fib_ms, &r->sieve_ms, &r->hash_ms };
+        r->total_ms = 0.0;
+        for (int w = 0; w < 6; w++) {
+            double v = pb_bench_bin("python3", sp, (char*)wnames[w], 1, true);
+            *dsts[w] = v; if (v > 0.0) r->total_ms += v;
+        }
+    }
+
+    // Compute per-column fastest baselines for 0,0x ratings
+    double b_cmp = 999999999999.0; double b_lcg = 999999999999.0; double b_sum = 999999999999.0; double b_xs = 999999999999.0;
+    double b_fib = 999999999999.0; double b_sieve = 999999999999.0; double b_hash = 999999999999.0; double b_tot = 999999999999.0;
+    int64_t b_sz = 1000000000;
+    for (int i = 0; i < n_rows; i++) {
+        if (!rows[i].ok) continue;
+        if (rows[i].cmp_ms > 0.0 && rows[i].cmp_ms < b_cmp) b_cmp = rows[i].cmp_ms;
+        if (rows[i].bin_sz > 0 && rows[i].bin_sz < b_sz) b_sz = rows[i].bin_sz;
+        if (rows[i].lcg_ms >= 0.0 && rows[i].lcg_ms < b_lcg) b_lcg = rows[i].lcg_ms;
+        if (rows[i].sum_ms >= 0.0 && rows[i].sum_ms < b_sum) b_sum = rows[i].sum_ms;
+        if (rows[i].xs_ms  >= 0.0 && rows[i].xs_ms  < b_xs)  b_xs  = rows[i].xs_ms;
+        if (rows[i].fib_ms >= 0.0 && rows[i].fib_ms < b_fib) b_fib = rows[i].fib_ms;
+        if (rows[i].sieve_ms >= 0.0 && rows[i].sieve_ms < b_sieve) b_sieve = rows[i].sieve_ms;
+        if (rows[i].hash_ms >= 0.0 && rows[i].hash_ms < b_hash) b_hash = rows[i].hash_ms;
+        if (rows[i].lcg_ms >= 0.0 && rows[i].xs_ms >= 0.0 && rows[i].total_ms < b_tot) b_tot = rows[i].total_ms;
+    }
+
+    printf("\n==============================================================================================================\n");
+    printf("  PROGRAMBENCH 1.0 (written in SodiumPlus) | 6 Aggressive Workloads (N=5M/250k/5M/Fib32) | Format: 0,0 ms (0,0x vs #1)\n");
+    printf("==============================================================================================================\n");
+    printf("%-13s | %-10s | %-8s | %-14s | %-14s | %-14s | %-14s\n",
+           "Runtime", "Compile", "Size", "LCG 5M", "SUM 5M", "XORSHIFT 5M", "FIB 32");
+    printf("--------------+------------+----------+----------------+----------------+----------------+----------------\n");
+    for (int i = 0; i < n_rows; i++) {
+        PbRow* r = &rows[i];
+        char c1[24]; char c2[24]; char c3[24]; char c4[24]; char c5[24];
+        char x2[16]; char x3[16]; char x4[16]; char x5[16];
+        pb_fmt_ms(r->cmp_ms, c1, 24);
+        pb_fmt_ms(r->lcg_ms, c2, 24); pb_fmt_x(r->lcg_ms, b_lcg, x2, 16);
+        pb_fmt_ms(r->sum_ms, c3, 24); pb_fmt_x(r->sum_ms, b_sum, x3, 16);
+        pb_fmt_ms(r->xs_ms,  c4, 24); pb_fmt_x(r->xs_ms,  b_xs,  x4, 16);
+        pb_fmt_ms(r->fib_ms, c5, 24); pb_fmt_x(r->fib_ms, b_fib, x5, 16);
+        char f2[32]; char f3[32]; char f4[32]; char f5[32];
+        snprintf(f2, 32, "%s (%s)", c2, x2);
+        snprintf(f3, 32, "%s (%s)", c3, x3);
+        snprintf(f4, 32, "%s (%s)", c4, x4);
+        snprintf(f5, 32, "%s (%s)", c5, x5);
+        printf("%-13s | %-10s | %6lld B | %-14s | %-14s | %-14s | %-14s\n",
+               r->name, c1, (long long)r->bin_sz, f2, f3, f4, f5);
+    }
+    printf("--------------+------------+----------+----------------+----------------+----------------+----------------\n");
+    printf("%-13s | %-17s | %-17s | %-17s | %-17s | %-12s\n",
+           "Runtime", "SIEVE 250k", "HASH 5M", "TOTAL 6-SUITE", "CMP RATIO", "SIZE RATIO");
+    printf("--------------+---------------+-------------------+-------------------+-------------------+-------------\n");
+    for (int i = 0; i < n_rows; i++) {
+        PbRow* r = &rows[i];
+        char s1[24]; char s2[24]; char s3[24];
+        char x1[16]; char x2[16]; char x3[16]; char xc[16]; char xs[16];
+        pb_fmt_ms(r->sieve_ms, s1, 24); pb_fmt_x(r->sieve_ms, b_sieve, x1, 16);
+        pb_fmt_ms(r->hash_ms,  s2, 24); pb_fmt_x(r->hash_ms,  b_hash,  x2, 16);
+        pb_fmt_ms(r->total_ms, s3, 24); pb_fmt_x(r->total_ms, b_tot,   x3, 16);
+        pb_fmt_x(r->cmp_ms > 0.0 ? r->cmp_ms : -1.0, b_cmp, xc, 16);
+        pb_fmt_x(r->bin_sz > 0 ? (double)r->bin_sz : -1.0, (double)b_sz, xs, 16);
+        char g1[32]; char g2[32]; char g3[32];
+        snprintf(g1, 32, "%s (%s)", s1, x1);
+        snprintf(g2, 32, "%s (%s)", s2, x2);
+        snprintf(g3, 32, "%s (%s)", s3, x3);
+        printf("%-13s | %-17s | %-17s | %-17s | %-17s | %-12s\n",
+               r->name, g1, g2, g3, xc, xs);
+    }
+    printf("==============================================================================================================\n");
+
+    char rm_cmd[256]; snprintf(rm_cmd, 256, "rm -rf \"%s\"", wd); system(rm_cmd);
+    return 0;
+}

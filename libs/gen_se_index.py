@@ -1,6 +1,6 @@
 import glob, os, re
 
-mods = sorted(glob.glob("libs/se_*.jpp"))
+mods = sorted(glob.glob("libs/se_*.sdp"))
 imports, calls, names = [], [], []
 for p in mods:
     bn = os.path.splitext(os.path.basename(p))[0]
@@ -12,7 +12,7 @@ for p in mods:
     calls.append(f"    if ({m.group(1)}(cls, meth, desc, regs, base, arg0, heap)) return true;")
     names.append(bn)
 
-code = f'''// AUTO-GENERATED Master Java SE Barrel (libs/jpp_se_all.jpp) — {len(names)} modules
+code = f'''// AUTO-GENERATED Master Java SE Barrel (libs/sdp_se_all.sdp) — {len(names)} modules
 {chr(10).join(imports)}
 
 fn nvm_se_all_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*, jctx: NvmJarCtx*) -> bool {{
@@ -20,7 +20,7 @@ fn nvm_se_all_invoke(cls: char*, meth: char*, desc: char*, regs: int64_t*, base:
     return nvm_se_full_invoke(cls, meth, desc, regs, base, arg0, heap, jctx);
 }}
 
-fn jpp_se_all_selftest() -> int {{
+fn sdp_se_all_selftest() -> int {{
     Arena hp = Arena_new(1048576); int64_t r[16] = {{0}}; int64_t ok = 0;
     // Core + Wave 1 + Wave 2 + Wave 3-5 checks (16/16)
     r[1]=(int64_t)(uintptr_t)"Wikipedia"; if (seu_invoke("java/util/zip/Adler32","update","",r,0,1,&hp) && r[0]==0x11E60398) ok++;
@@ -39,9 +39,9 @@ fn jpp_se_all_selftest() -> int {{
     seq_invoke("java/util/ArrayDeque","<init>","",r,0,1,&hp); int64_t dq=r[0]; r[0]=dq; r[1]=10; seq_invoke("java/util/ArrayDeque","addFirst","",r,0,1,&hp); r[0]=dq; r[1]=20; seq_invoke("java/util/ArrayDeque","addLast","",r,0,1,&hp); r[0]=dq; seq_invoke("java/util/ArrayDeque","pollFirst","",r,0,1,&hp); if (r[0]==10) ok++;
     r[1]=(int64_t)(uintptr_t)"https://example.org:8443/api/v1"; seh_invoke("java/net/URI","create","",r,0,1,&hp); int64_t u=r[0]; r[0]=u; seh_invoke("java/net/URI","getPort","",r,0,1,&hp); if (r[0]==8443) ok++;
     r[1]=9; ser_invoke("java/lang/reflect/Modifier","isStatic","",r,0,1,&hp); if (r[0]==1) ok++;
-    printf("[se-all-test] %lld/16 passed across {len(names)} auto-indexed libs/se_*.jpp modules\\n", (long long)ok);
+    printf("[se-all-test] %lld/16 passed across {len(names)} auto-indexed libs/se_*.sdp modules\\n", (long long)ok);
     return (ok == 16) ? 0 : 1;
 }}
 '''
-open("libs/jpp_se_all.jpp", "w").write(code)
-print(f"[auto-index] Generated libs/jpp_se_all.jpp from {len(names)} modules: {', '.join(names)}")
+open("libs/sdp_se_all.sdp", "w").write(code)
+print(f"[auto-index] Generated libs/sdp_se_all.sdp from {len(names)} modules: {', '.join(names)}")

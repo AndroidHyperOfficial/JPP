@@ -1,8 +1,0 @@
-// Auto-ported JPP class: math/FastOps extends java/lang/Object
-struct math_FastOps {
-    _pad: int64_t,
-}
-// method square(I)I (4B bytecode -> plugins/se_ported/math/FastOps.jpr)
-fn math_FastOps_square_meta() -> int64_t { return 4; }
-// method add3(III)I (6B bytecode -> plugins/se_ported/math/FastOps.jpr)
-fn math_FastOps_add3_meta() -> int64_t { return 6; }

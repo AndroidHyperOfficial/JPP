@@ -1,0 +1,214 @@
+// SodiumPlus 1.0 Plugin Engine (.sdp) + jar2jpr Converter
+// License: GPL-3.0 (core engine); .sdp plugins use LGPL-3.0-only
+
+struct JprMeta { name: char[64], version: char[32], author: char[64], license: char[64], fn_count: int64_t, }
+struct JprEntry { key: char*, op: char*, has_bc: bool, prog: NvmProgram, }
+struct JprTable { items: JprEntry*, count: int64_t, cap: int64_t, metas: JprMeta[64], meta_cnt: int64_t, loaded: bool, }
+static JprTable g_jpr = { 0, 0, 0, {0}, 0, false };
+
+fn jpr_register_full(key: char*, op: char*, bc: int64_t*, bclen: int64_t) {
+    for (int64_t i = 0; i < g_jpr.count; i++) {
+        if (strcmp(g_jpr.items[i].key, key) == 0) {
+            free(g_jpr.items[i].op); g_jpr.items[i].op = strdup(op);
+            g_jpr.items[i].has_bc = (bclen > 0);
+            if (bclen > 0) { NvmProgram pg = { bc, bclen, 0, 0, 0, 0, 0, 0 }; nvm_jit_compile(&pg); g_jpr.items[i].prog = pg; }
+            return;
+        }
+    }
+    if (g_jpr.count >= g_jpr.cap) {
+        g_jpr.cap = g_jpr.cap ? g_jpr.cap * 2 : 32;
+        g_jpr.items = (JprEntry*)realloc(g_jpr.items, (size_t)g_jpr.cap * sizeof(JprEntry));
+    }
+    int64_t i = g_jpr.count++;
+    g_jpr.items[i].key = strdup(key); g_jpr.items[i].op = strdup(op); g_jpr.items[i].has_bc = (bclen > 0);
+    if (bclen > 0) { NvmProgram pg = { bc, bclen, 0, 0, 0, 0, 0, 0 }; nvm_jit_compile(&pg); g_jpr.items[i].prog = pg; }
+    else { memset(&g_jpr.items[i].prog, 0, sizeof(NvmProgram)); }
+}
+
+fn jpr_load_file(path: char*) -> int64_t {
+    FILE* f = fopen(path, "rb"); if (!f) return 0;
+    char line[2048]; char cur_key[256] = {0}; char cur_op[512] = {0};
+    int64_t* bc = 0; int64_t bclen = 0; int64_t bccap = 0; int64_t loaded = 0;
+    int64_t mi = (g_jpr.meta_cnt < 64) ? g_jpr.meta_cnt++ : 63;
+    memset(&g_jpr.metas[mi], 0, sizeof(JprMeta));
+    snprintf(g_jpr.metas[mi].name, 64, "%s", path);
+    snprintf(g_jpr.metas[mi].version, 32, "1.0");
+    snprintf(g_jpr.metas[mi].license, 64, "LGPL-3.0-only");
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char* p = line; while (*p == 32 || *p == 9) p++;
+        if (p[0] == 0 || (p[0] == 47 && p[1] == 47)) continue;
+        if (strncmp(p, "@plugin ", 8) == 0) snprintf(g_jpr.metas[mi].name, 64, "%s", p + 8);
+        else if (strncmp(p, "@version ", 9) == 0) snprintf(g_jpr.metas[mi].version, 32, "%s", p + 9);
+        else if (strncmp(p, "@author ", 8) == 0) snprintf(g_jpr.metas[mi].author, 64, "%s", p + 8);
+        else if (strncmp(p, "@license ", 9) == 0) snprintf(g_jpr.metas[mi].license, 64, "%s", p + 9);
+        else if (strncmp(p, "@jpr ", 5) == 0) {
+            snprintf(cur_key, sizeof(cur_key), "%s", p + 5);
+            char* sp = strchr(cur_key, 32); if (sp) *sp = 0;
+            cur_op[0] = 0; bc = 0; bclen = 0; bccap = 0;
+        } else if (strncmp(p, "@bc ", 4) == 0 && cur_key[0] != 0) {
+            char* q = p + 4;
+            while (*q) {
+                while (*q == 32 || *q == 9) q++;
+                if (*q == 0) break;
+                int64_t ins = (int64_t)strtoll(q, &q, 16);
+                if (bclen >= bccap) { bccap = bccap ? bccap * 2 : 32; bc = (int64_t*)realloc(bc, (size_t)bccap * sizeof(int64_t)); }
+                bc[bclen++] = ins;
+            }
+        } else if (strncmp(p, "@end", 4) == 0 && cur_key[0] != 0) {
+            jpr_register_full(cur_key, cur_op[0] ? cur_op : "bc", bc, bclen);
+            cur_key[0] = 0; g_jpr.metas[mi].fn_count++; loaded++;
+        } else if (cur_key[0] != 0) { snprintf(cur_op, sizeof(cur_op), "%s", p); }
+    }
+    fclose(f); return loaded;
+}
+
+fn jpr_load_dir(dir_path: char*) {
+    if (g_jpr.loaded) return; g_jpr.loaded = true;
+    DIR* d = opendir(dir_path); if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != 0) {
+        size_t l = strlen(e->d_name);
+        if (l > 4 && strcmp(e->d_name + l - 4, ".sdp") == 0) {
+            char fp[512]; snprintf(fp, sizeof(fp), "%s/%s", dir_path, e->d_name); jpr_load_file(fp);
+        }
+    }
+    closedir(d);
+}
+
+fn jpr_list_plugins() {
+    jpr_load_dir("plugins");
+    printf("Loaded .sdp plugins (%lld):\n", (long long)g_jpr.meta_cnt);
+    for (int64_t i = 0; i < g_jpr.meta_cnt; i++) {
+        printf("  - %s v%s [%s] (%lld methods)\n", g_jpr.metas[i].name, g_jpr.metas[i].version, g_jpr.metas[i].license, (long long)g_jpr.metas[i].fn_count);
+    }
+}
+
+fn jpr_try_invoke(cls: char*, meth: char*, regs: int64_t*, base: int64_t, arg0: int64_t, heap: Arena*) -> bool {
+    jpr_load_dir("plugins");
+    char key[256]; snprintf(key, sizeof(key), "%s.%s", cls, meth);
+    for (int64_t i = 0; i < g_jpr.count; i++) {
+        if (strcmp(g_jpr.items[i].key, key) == 0) {
+            if (g_jpr.items[i].has_bc) { regs[base] = nvm_run_ctx(&g_jpr.items[i].prog, 0, &regs[arg0], 4); return true; }
+            char* op = g_jpr.items[i].op;
+            int64_t a = regs[arg0]; int64_t b = regs[arg0 + 1]; int64_t c = regs[arg0 + 2];
+            if (strncmp(op, "clamp(", 6) == 0) { regs[base] = (a < b) ? b : ((a > c) ? c : a); return true; }
+            if (strncmp(op, "signum(", 7) == 0) { regs[base] = (a > 0) ? 1 : ((a < 0) ? -1 : 0); return true; }
+            if (strncmp(op, "abs(", 4) == 0) { regs[base] = (a < 0) ? -a : a; return true; }
+            if (strncmp(op, "min(", 4) == 0) { regs[base] = (a < b) ? a : b; return true; }
+            if (strncmp(op, "max(", 4) == 0) { regs[base] = (a > b) ? a : b; return true; }
+            if (strncmp(op, "add(", 4) == 0) { regs[base] = a + b; return true; }
+            if (strncmp(op, "sub(", 4) == 0) { regs[base] = a - b; return true; }
+            if (strncmp(op, "mul(", 4) == 0) { regs[base] = (strstr(op, "arg0, arg0") != 0) ? (a * a) : (a * b); return true; }
+            if (strncmp(op, "div(", 4) == 0) { regs[base] = b ? (a / b) : 0; return true; }
+            if (strncmp(op, "mod(", 4) == 0) { regs[base] = b ? (a % b) : 0; return true; }
+            if (strncmp(op, "parse_int(", 10) == 0) { char* s = (char*)(uintptr_t)a; regs[base] = s ? (int64_t)strtoll(s, 0, 10) : 0; return true; }
+            if (strncmp(op, "now_ms(", 7) == 0) { regs[base] = time_now_ms(); return true; }
+            if (strncmp(op, "str_len(", 8) == 0) { char* s = (char*)(uintptr_t)a; regs[base] = s ? (int64_t)strlen(s) : 0; return true; }
+            if (strncmp(op, "str_eq(", 7) == 0) { char* s1 = (char*)(uintptr_t)a; char* s2 = (char*)(uintptr_t)b; regs[base] = (s1 && s2 && strcmp(s1, s2) == 0) ? 1 : 0; return true; }
+            if (strncmp(op, "str_contains(", 13) == 0) { char* s1 = (char*)(uintptr_t)a; char* s2 = (char*)(uintptr_t)b; regs[base] = (s1 && s2 && strstr(s1, s2) != 0) ? 1 : 0; return true; }
+            if (strncmp(op, "str_upper(", 10) == 0 || strncmp(op, "str_lower(", 10) == 0) {
+                char* s = (char*)(uintptr_t)a; if (!s) { regs[base] = 0; return true; }
+                int64_t l = (int64_t)strlen(s); char* out = (char*)(uintptr_t)Arena_alloc(heap, l + 1);
+                for (int64_t k = 0; k < l; k++) out[k] = (strncmp(op, "str_upper(", 10) == 0) ? (char)toupper((unsigned char)s[k]) : (char)tolower((unsigned char)s[k]);
+                out[l] = 0; regs[base] = (int64_t)(uintptr_t)out; return true;
+            }
+            if (strncmp(op, "str_trim(", 9) == 0) {
+                char* s = (char*)(uintptr_t)a; if (!s) { regs[base] = 0; return true; }
+                while (*s == 32 || *s == 9 || *s == 10 || *s == 13) s++;
+                int64_t l = (int64_t)strlen(s); while (l > 0 && (s[l-1] == 32 || s[l-1] == 9 || s[l-1] == 10 || s[l-1] == 13)) l--;
+                char* out = (char*)(uintptr_t)Arena_alloc(heap, l + 1); memcpy(out, s, (size_t)l); out[l] = 0; regs[base] = (int64_t)(uintptr_t)out; return true;
+            }
+            if (strncmp(op, "const_int(", 10) == 0) { regs[base] = (int64_t)strtoll(op + 10, 0, 10); return true; }
+        }
+    }
+    return false;
+}
+
+// --- jar2jpr: Converts any .jar (ZIP Central Directory + Deflate) into a NativeVM .sdp plugin ---
+fn nvm_jar2jpr(jar_path: char*, out_jpr: char*) -> int64_t {
+    FILE* f = fopen(jar_path, "rb"); if (!f) { fprintf(stderr, "error: cannot open jar %s\n", jar_path); return 1; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t* raw = (uint8_t*)malloc((size_t)sz); fread(raw, 1, (size_t)sz, f); fclose(f);
+    ByteBuf jar = ByteBuf_from_raw((int64_t)(uintptr_t)raw, (int64_t)sz);
+
+    FILE* out = fopen(out_jpr, "wb"); if (!out) { free(raw); return 1; }
+    fprintf(out, "// Generated by sodiumplus 1.0 jar2jpr from %s\n", jar_path);
+    fprintf(out, "// License: LGPL-3.0-only (apps using this plugin may remain proprietary)\n");
+    fprintf(out, "@plugin %s\n@version 1.0\n@license LGPL-3.0-only\n\n", jar_path);
+
+    int64_t eocd = -1;
+    for (int64_t p = jar.len - 22; p >= 0 && p >= jar.len - 65560; p--) { if (ByteBuf_get_u32_le(&jar, p) == (int64_t)0x06054B50) { eocd = p; break; } }
+    int64_t cd_off = (eocd >= 0) ? ByteBuf_get_u32_le(&jar, eocd + 16) : 0;
+    int64_t cd_cnt = (eocd >= 0) ? ByteBuf_get_u16_le(&jar, eocd + 10) : 9999;
+    int64_t pos = cd_off; int64_t classes = 0; int64_t methods = 0;
+
+    for (int64_t ei = 0; ei < cd_cnt; ei++) {
+        int64_t method = 0; int64_t comp_sz = 0; int64_t uncomp_sz = 0; int64_t data_off = 0;
+        if (eocd >= 0) {
+            if (pos + 46 > jar.len || ByteBuf_get_u32_le(&jar, pos) != (int64_t)0x02014B50) break;
+            method = ByteBuf_get_u16_le(&jar, pos + 10); comp_sz = ByteBuf_get_u32_le(&jar, pos + 20);
+            uncomp_sz = ByteBuf_get_u32_le(&jar, pos + 24); int64_t nlen = ByteBuf_get_u16_le(&jar, pos + 28);
+            int64_t elen = ByteBuf_get_u16_le(&jar, pos + 30); int64_t clen_c = ByteBuf_get_u16_le(&jar, pos + 32);
+            int64_t lfh = ByteBuf_get_u32_le(&jar, pos + 42); pos += 46 + nlen + elen + clen_c;
+            if (lfh + 30 > jar.len) continue;
+            data_off = lfh + 30 + ByteBuf_get_u16_le(&jar, lfh + 26) + ByteBuf_get_u16_le(&jar, lfh + 28);
+        } else {
+            if (pos + 30 >= jar.len || ByteBuf_get_u32_le(&jar, pos) != (int64_t)0x04034B50) break;
+            method = ByteBuf_get_u16_le(&jar, pos + 8); comp_sz = ByteBuf_get_u32_le(&jar, pos + 18);
+            uncomp_sz = ByteBuf_get_u32_le(&jar, pos + 22);
+            data_off = pos + 30 + ByteBuf_get_u16_le(&jar, pos + 26) + ByteBuf_get_u16_le(&jar, pos + 28); pos = data_off + comp_sz;
+        }
+        ByteBuf cls = ByteBuf_new(uncomp_sz + 128); bool ok_c = false;
+        if (method == 0 && comp_sz > 4) { free(cls.data); cls = ByteBuf_from_raw((int64_t)(uintptr_t)(raw + data_off), comp_sz); ok_c = true; }
+        else if (method == 8 && comp_sz > 0 && data_off + comp_sz <= jar.len) ok_c = zip_inflate(raw + data_off, comp_sz, &cls);
+        if (ok_c && cls.len > 10 && ByteBuf_get_u32_be(&cls, 0) == (int64_t)0xCAFEBABE) {
+            classes++;
+            CpPool* cp = cp_pool_new(ByteBuf_get_u16_be(&cls, 8)); int64_t coff = 10; int64_t code_ni = -1;
+            for (int64_t idx = 1; idx < cp->count; idx++) {
+                int64_t tag = ByteBuf_get_u8(&cls, coff++); cp->tags[idx] = tag;
+                if (tag == 1) { int64_t sl = ByteBuf_get_u16_be(&cls, coff); coff += 2; char* s = (char*)malloc((size_t)sl + 1); memcpy(s, cls.data + coff, (size_t)sl); s[sl] = 0; cp->strs[idx] = s; if (strcmp(s, "Code") == 0) code_ni = idx; coff += sl; }
+                else if (tag == 3 || tag == 4) { cp->ints[idx] = ByteBuf_get_u32_be(&cls, coff); coff += 4; }
+                else if (tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) { cp->idx1[idx] = ByteBuf_get_u16_be(&cls, coff); cp->idx2[idx] = ByteBuf_get_u16_be(&cls, coff + 2); coff += 4; }
+                else if (tag == 5 || tag == 6) { coff += 8; idx++; }
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) { cp->idx1[idx] = ByteBuf_get_u16_be(&cls, coff); coff += 2; }
+                else if (tag == 15) coff += 3;
+            }
+            int64_t tc = ByteBuf_get_u16_be(&cls, coff + 2); int64_t sc = ByteBuf_get_u16_be(&cls, coff + 4);
+            char* cn = (tc < cp->count && cp->idx1[tc] < cp->count && cp->strs[cp->idx1[tc]]) ? cp->strs[cp->idx1[tc]] : "Unknown";
+            char* sn = (sc > 0 && sc < cp->count && cp->idx1[sc] < cp->count && cp->strs[cp->idx1[sc]]) ? cp->strs[cp->idx1[sc]] : "java/lang/Object";
+            fprintf(out, "// class %s extends %s (cp=%lld)\n", cn, sn, (long long)cp->count);
+            coff += 6; coff += 2 + ByteBuf_get_u16_be(&cls, coff) * 2;
+            int64_t fc = ByteBuf_get_u16_be(&cls, coff); coff += 2;
+            for (int64_t fi = 0; fi < fc; fi++) {
+                int64_t fni = ByteBuf_get_u16_be(&cls, coff + 2); int64_t fdi = ByteBuf_get_u16_be(&cls, coff + 4);
+                fprintf(out, "// field %s %s\n", (fni < cp->count && cp->strs[fni]) ? cp->strs[fni] : "", (fdi < cp->count && cp->strs[fdi]) ? cp->strs[fdi] : "");
+                int64_t ac = ByteBuf_get_u16_be(&cls, coff + 6); coff += 8; for (int64_t ai = 0; ai < ac; ai++) coff += 6 + ByteBuf_get_u32_be(&cls, coff + 2);
+            }
+            int64_t mc = ByteBuf_get_u16_be(&cls, coff); coff += 2;
+            for (int64_t mi = 0; mi < mc; mi++) {
+                int64_t mni = ByteBuf_get_u16_be(&cls, coff + 2); int64_t mdi = ByteBuf_get_u16_be(&cls, coff + 4);
+                char* mn = (mni < cp->count && cp->strs[mni]) ? cp->strs[mni] : "";
+                char* md = (mdi < cp->count && cp->strs[mdi]) ? cp->strs[mdi] : "";
+                int64_t ac = ByteBuf_get_u16_be(&cls, coff + 6); coff += 8;
+                for (int64_t ai = 0; ai < ac; ai++) {
+                    int64_t an = ByteBuf_get_u16_be(&cls, coff); int64_t al = ByteBuf_get_u32_be(&cls, coff + 2);
+                    if (an == code_ni) {
+                        int64_t ml = ByteBuf_get_u16_be(&cls, coff + 8); int64_t cl = ByteBuf_get_u32_be(&cls, coff + 10);
+                        NvmProgram pg = jvm_translate_code(&cls, cp, coff + 14, cl, ml);
+                        fprintf(out, "@jpr %s.%s %s\n@bc", cn, mn, md);
+                        for (int64_t k = 0; k < pg.code_len; k++) fprintf(out, " %08x", (unsigned int)(pg.code[k] & (int64_t)0xFFFFFFFF));
+                        fprintf(out, "\n@end\n\n");
+                        free(pg.code); free(pg.consts); methods++;
+                    }
+                    coff += 6 + al;
+                }
+            }
+            cp_pool_free(cp);
+        }
+        if (method != 0) free(cls.data);
+    }
+    fclose(out); free(raw);
+    printf("[jar2jpr] converted %lld classes, %lld methods -> %s\n", (long long)classes, (long long)methods, out_jpr);
+    return 0;
+}

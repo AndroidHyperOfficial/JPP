@@ -1,0 +1,291 @@
+// SodiumPlus Multi-Pass 3-Address IR, Optimizer & Linear-Scan RegAlloc (sdp_multipass_ir.sdp)
+// Requires ctx = arena_alloc(512): [32]=IR [33]=len [34]=vreg [35]=lbl [36]=rmap [37]=smap
+// [38]=max_regs [39]=spills [40]=loop_cnt [41]=transforms
+// Ops (8 ints/slot: op,dst,a,b,ex,flg,meta,rsv):
+// 0=NOP 1=MOV 2=IMM 3=ADD 4=SUB 5=MUL 6=DIV 7=MOD 8=SHL 9=SHR 10=AND 11=OR 12=XOR
+// 13=NEG 14=NOT 15=CMP 16=LABEL 17=JMP 18=BRZ 19=BRNZ 20=BRCMP 21=LD64 22=ST64
+// 23=LD8 24=ST8 25=ARG 26=CALL 27=RET 28=LOOP_HDR 29=LOOP_END 30=STR 31=ADDI
+// 32=SUBI 33=SHLI 34=SHRI 35=ANDI 36=ORI 37=XORI 38=CMPI 39=BRCMPI 40=SYS 41=ALLOCA 42=MADD 43=MULI
+// Cond (ex): 0:== 1:!= 2:< 3:<= 4:> 5:>=
+
+fn ir_init(ctx: int, max_regs: int) {
+    if ctx[32] == 0 { ctx[32] = arena_alloc(1048576); }
+    if ctx[36] == 0 { ctx[36] = arena_alloc(32768); }
+    if ctx[37] == 0 { ctx[37] = arena_alloc(32768); }
+    ctx[33]=0; ctx[34]=0; ctx[35]=0; ctx[38]=max_regs; ctx[39]=0; ctx[40]=0; ctx[41]=0;
+}
+fn ir_new_vreg(ctx: int) -> int { let v=ctx[34]; if v<4095 { ctx[34]=v+1; } return v; }
+fn ir_new_label(ctx: int) -> int { let l=ctx[35]; ctx[35]=l+1; return l; }
+fn ir_new_loop(ctx: int) -> int  { let l=ctx[40]; ctx[40]=l+1; return l; }
+fn ir_emit(ctx: int, op: int, d: int, a: int, b: int, ex: int) -> int {
+    let n=ctx[33]; if n>=16380 { return n; }
+    let ir=ctx[32]; let o=n<<3;
+    ir[o]=op; ir[o+1]=d; ir[o+2]=a; ir[o+3]=b; ir[o+4]=ex; ir[o+5]=0; ir[o+6]=0; ir[o+7]=0;
+    ctx[33]=n+1; return n;
+}
+fn ir_pow2(x: int) -> int {
+    if x<=0 || (x&(x-1))!=0 { return -1; }
+    let mut k=0; let mut v=x; while v>1 { v=v>>1; k=k+1; } return k;
+}
+fn ir_inv_cc(c: int) -> int {
+    if c==0 { return 1; } if c==1 { return 0; } if c==2 { return 5; }
+    if c==3 { return 4; } if c==4 { return 3; } return 2;
+}
+fn ir_is_pure(op: int) -> int { if (op>=1&&op<=15)||(op>=30&&op<=38)||op==42||op==43 { return 1; } return 0; }
+fn ir_has_dst(op: int) -> int { if ir_is_pure(op)!=0||op==21||op==23||op==26||op==40||op==41 { return 1; } return 0; }
+fn ir_eval_bin(op: int, a: int, b: int, ex: int) -> int {
+    if op==3||op==31 { return a+b; } if op==4||op==32 { return a-b; } if op==5||op==43 { return a*b; }
+    if op==6 { if b!=0 { return a/b; } return 0; } if op==7 { if b!=0 { return a%b; } return 0; }
+    if op==8||op==33 { return a<<(b&63); } if op==9||op==34 { return a>>(b&63); }
+    if op==10||op==35 { return a&b; } if op==11||op==36 { return a|b; } if op==12||op==37 { return a^b; }
+    if op==15||op==38 {
+        if ex==0 { if a==b { return 1; } return 0; } if ex==1 { if a!=b { return 1; } return 0; }
+        if ex==2 { if a<b  { return 1; } return 0; } if ex==3 { if a<=b { return 1; } return 0; }
+        if ex==4 { if a>b  { return 1; } return 0; } if a>=b { return 1; } return 0;
+    }
+    return 0;
+}
+fn ir_res_alias(al: int, v: int) -> int {
+    if v<0||v>=4096 { return v; } let mut cur=v;
+    for k in 0..8 { let nx=al[cur]; if nx==cur||nx<0||nx>=4096 { return cur; } cur=nx; } return cur;
+}
+fn ir_kill(isc: int, al: int, v: int, mv: int) {
+    if v<0||v>=4096 { return; } isc[v]=0; al[v]=v;
+    for k in 0..mv { if al[k]==v { al[k]=k; } }
+}
+fn ir_clr(isc: int, al: int, mv: int) { for k in 0..mv { isc[k]=0; al[k]=k; } }
+
+fn ir_pass_fold(ctx: int) -> int {
+    let ir=ctx[32]; let ln=ctx[33]; let mv=ctx[34]; if mv>4096 { return 0; }
+    let isc=arena_alloc(32768); let cv=arena_alloc(32768); let al=arena_alloc(32768);
+    ir_clr(isc, al, mv); let mut ch=0;
+    for i in 0..ln {
+        let o=i<<3; let op=ir[o]; let d=ir[o+1]; let a=ir[o+2]; let b=ir[o+3]; let ex=ir[o+4];
+        if op==16||op==28||op==29 { ir_clr(isc, al, mv); }
+        else if op==2 { ir_kill(isc,al,d,mv); if d>=0&&d<4096 { isc[d]=1; cv[d]=a; } }
+        else if op==1 {
+            let ra=ir_res_alias(al,a); ir_kill(isc,al,d,mv);
+            if ra==d { ir[o]=0; ch=ch+1; }
+            else if ra>=0&&ra<4096&&isc[ra]!=0 { ir[o]=2; ir[o+2]=cv[ra]; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=cv[ra]; } ch=ch+1; }
+            else { ir[o+2]=ra; if d>=0&&d<4096 { al[d]=ra; } }
+        } else if op==13||op==14 {
+            let ra=ir_res_alias(al,a); ir[o+2]=ra; ir_kill(isc,al,d,mv);
+            if ra>=0&&ra<4096&&isc[ra]!=0 {
+                let mut r=0; if op==13 { r=-cv[ra]; } else { if cv[ra]==0 { r=1; } }
+                ir[o]=2; ir[o+2]=r; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=r; } ch=ch+1;
+            }
+        } else if op>=3&&op<=12 {
+            let ra=ir_res_alias(al,a); let rb=ir_res_alias(al,b); ir[o+2]=ra; ir[o+3]=rb;
+            let ca=(ra>=0&&ra<4096&&isc[ra]!=0); let cb=(rb>=0&&rb<4096&&isc[rb]!=0);
+            ir_kill(isc,al,d,mv);
+            if ca!=0&&cb!=0 { let r=ir_eval_bin(op,cv[ra],cv[rb],0); ir[o]=2; ir[o+2]=r; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=r; } ch=ch+1; }
+            else if (op==4||op==12)&&ra==rb { ir[o]=2; ir[o+2]=0; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=0; } ch=ch+1; }
+            else if (op==10||op==11)&&ra==rb { ir[o]=1; ir[o+3]=0; if d>=0&&d<4096 { al[d]=ra; } ch=ch+1; }
+            else if op==3&&(cb!=0||ca!=0) {
+                let mut rv=ra; let mut im=0; if cb!=0 { rv=ra; im=cv[rb]; } else { rv=rb; im=cv[ra]; }
+                if im==0 { ir[o]=1; ir[o+2]=rv; ir[o+3]=0; if d>=0&&d<4096 { al[d]=rv; } } else { ir[o]=31; ir[o+2]=rv; ir[o+3]=im; } ch=ch+1;
+            } else if op==4&&cb!=0 {
+                if cv[rb]==0 { ir[o]=1; ir[o+3]=0; if d>=0&&d<4096 { al[d]=ra; } } else { ir[o]=32; ir[o+3]=cv[rb]; } ch=ch+1;
+            } else if op==5&&(cb!=0||ca!=0) {
+                let mut rv=ra; let mut im=0; if cb!=0 { rv=ra; im=cv[rb]; } else { rv=rb; im=cv[ra]; }
+                let pk=ir_pow2(im);
+                if im==0 { ir[o]=2; ir[o+2]=0; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=0; } }
+                else if im==-1 { ir[o]=13; ir[o+2]=rv; ir[o+3]=0; }
+                else if pk==0 { ir[o]=1; ir[o+2]=rv; ir[o+3]=0; if d>=0&&d<4096 { al[d]=rv; } }
+                else if pk>0 { ir[o]=33; ir[o+2]=rv; ir[o+3]=pk; } else { ir[o]=43; ir[o+2]=rv; ir[o+3]=im; } ch=ch+1;
+            } else if op==6&&cb!=0&&cv[rb]==1 { ir[o]=1; ir[o+3]=0; if d>=0&&d<4096 { al[d]=ra; } ch=ch+1; }
+            else if op==7&&cb!=0&&cv[rb]==1 { ir[o]=2; ir[o+2]=0; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=0; } ch=ch+1; }
+            else if (op==8||op==9)&&cb!=0 { let sh=cv[rb]&63; if sh==0 { ir[o]=1; ir[o+3]=0; if d>=0&&d<4096 { al[d]=ra; } } else { ir[o]=33+(op-8); ir[o+3]=sh; } ch=ch+1; }
+            else if op==10&&(cb!=0||ca!=0) {
+                let mut rv=ra; let mut im=0; if cb!=0 { rv=ra; im=cv[rb]; } else { rv=rb; im=cv[ra]; }
+                if im==0 { ir[o]=2; ir[o+2]=0; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=0; } }
+                else if im==-1 { ir[o]=1; ir[o+2]=rv; ir[o+3]=0; if d>=0&&d<4096 { al[d]=rv; } } else { ir[o]=35; ir[o+2]=rv; ir[o+3]=im; } ch=ch+1;
+            } else if (op==11||op==12)&&(cb!=0||ca!=0) {
+                let mut rv=ra; let mut im=0; if cb!=0 { rv=ra; im=cv[rb]; } else { rv=rb; im=cv[ra]; }
+                if im==0 { ir[o]=1; ir[o+2]=rv; ir[o+3]=0; if d>=0&&d<4096 { al[d]=rv; } } else { ir[o]=36+(op-11); ir[o+2]=rv; ir[o+3]=im; } ch=ch+1;
+            }
+        } else if op==15 {
+            let ra=ir_res_alias(al,a); let rb=ir_res_alias(al,b); ir[o+2]=ra; ir[o+3]=rb;
+            let ca=(ra>=0&&ra<4096&&isc[ra]!=0); let cb=(rb>=0&&rb<4096&&isc[rb]!=0); ir_kill(isc,al,d,mv);
+            if ca!=0&&cb!=0 { let r=ir_eval_bin(15,cv[ra],cv[rb],ex); ir[o]=2; ir[o+2]=r; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=r; } ch=ch+1; }
+            else if cb!=0 { ir[o]=38; ir[o+3]=cv[rb]; ch=ch+1; }
+        } else if (op>=31&&op<=38)||op==43 {
+            let ra=ir_res_alias(al,a); ir[o+2]=ra; let ca=(ra>=0&&ra<4096&&isc[ra]!=0); ir_kill(isc,al,d,mv);
+            if ca!=0 { let r=ir_eval_bin(op,cv[ra],b,ex); ir[o]=2; ir[o+2]=r; ir[o+3]=0; if d>=0&&d<4096 { isc[d]=1; cv[d]=r; } ch=ch+1; }
+        } else if op==18||op==19 {
+            let ra=ir_res_alias(al,a); ir[o+2]=ra;
+            if ra>=0&&ra<4096&&isc[ra]!=0 { if (op==18&&cv[ra]==0)||(op==19&&cv[ra]!=0) { ir[o]=17; ir[o+2]=0; } else { ir[o]=0; } ch=ch+1; }
+        } else if op==20 {
+            let ra=ir_res_alias(al,a); let rb=ir_res_alias(al,b); ir[o+2]=ra; ir[o+3]=rb;
+            if ra>=0&&ra<4096&&isc[ra]!=0&&rb>=0&&rb<4096&&isc[rb]!=0 { if ir_eval_bin(15,cv[ra],cv[rb],ex)!=0 { ir[o]=17; ir[o+2]=0; ir[o+3]=0; } else { ir[o]=0; } ch=ch+1; }
+        } else if op==39 {
+            let ra=ir_res_alias(al,a); ir[o+2]=ra;
+            if ra>=0&&ra<4096&&isc[ra]!=0 { if ir_eval_bin(15,cv[ra],b,ex)!=0 { ir[o]=17; ir[o+2]=0; ir[o+3]=0; } else { ir[o]=0; } ch=ch+1; }
+        } else if op==21||op==23 { ir[o+2]=ir_res_alias(al,a); ir[o+3]=ir_res_alias(al,b); ir_kill(isc,al,d,mv); }
+        else if op==22||op==24 { ir[o+1]=ir_res_alias(al,d); ir[o+2]=ir_res_alias(al,a); ir[o+3]=ir_res_alias(al,b); }
+        else if op==25||op==27||op==41 { ir[o+2]=ir_res_alias(al,a); if op==41 { ir_kill(isc,al,d,mv); } }
+        else if op==42 { ir[o+2]=ir_res_alias(al,a); ir[o+3]=ir_res_alias(al,b); ir[o+4]=ir_res_alias(al,ex); ir_kill(isc,al,d,mv); }
+        else if op==26||op==30||op==40 { ir_kill(isc,al,d,mv); }
+    }
+    ctx[41]=ctx[41]+ch; return ch;
+}
+
+fn ir_pass_cse(ctx: int) -> int {
+    let ir=ctx[32]; let ln=ctx[33]; let tab=arena_alloc(12288); for k in 0..1536 { tab[k]=0; } let mut ch=0;
+    for i in 0..ln {
+        let o=i<<3; let op=ir[o]; let d=ir[o+1]; let a=ir[o+2]; let b=ir[o+3]; let ex=ir[o+4];
+        if op==16||op==17||op==26||op==28||op==29||op==40 { for k in 0..256 { tab[k*6]=0; } }
+        else if (op>=3&&op<=15)||(op>=31&&op<=38)||op==43 {
+            let mut ea=a; let mut eb=b;
+            if (op==3||op==5||op==10||op==11||op==12)&&eb<ea { ea=b; eb=a; }
+            let h=(op*131+ea*17+eb*31+ex*7)&255; let mut hit=-1; let mut pr=0;
+            while pr<8&&hit<0 { let s=((h+pr)&255)*6; if tab[s]!=0&&tab[s+1]==op&&tab[s+2]==ea&&tab[s+3]==eb&&tab[s+4]==ex { hit=tab[s+5]; } pr=pr+1; }
+            for k in 0..256 { let s=k*6; if tab[s]!=0&&(tab[s+5]==d||tab[s+2]==d||tab[s+3]==d) { tab[s]=0; } }
+            if hit>=0&&hit!=d { ir[o]=1; ir[o+2]=hit; ir[o+3]=0; ir[o+4]=0; ch=ch+1; }
+            else {
+                let mut ins=-1; let mut p2=0; while p2<8&&ins<0 { let s=((h+p2)&255)*6; if tab[s]==0 { ins=s; } p2=p2+1; }
+                if ins<0 { ins=h*6; } tab[ins]=1; tab[ins+1]=op; tab[ins+2]=ea; tab[ins+3]=eb; tab[ins+4]=ex; tab[ins+5]=d;
+            }
+        } else if ir_has_dst(op)!=0 { for k in 0..256 { let s=k*6; if tab[s]!=0&&(tab[s+5]==d||tab[s+2]==d||tab[s+3]==d) { tab[s]=0; } } }
+    }
+    ctx[41]=ctx[41]+ch; return ch;
+}
+
+fn ir_uses(ir: int, ln: int, u: int, mv: int) {
+    for k in 0..mv { u[k]=0; }
+    for i in 0..ln {
+        let o=i<<3; let op=ir[o]; let d=ir[o+1]; let a=ir[o+2]; let b=ir[o+3]; let ex=ir[o+4];
+        if op==1||op==13||op==14||op==18||op==19||op==25||op==27||op==41||(op>=31&&op<=39)||op==43 { if a>=0&&a<mv { u[a]=u[a]+1; } }
+        else if (op>=3&&op<=12)||op==15||op==20||op==21||op==23 { if a>=0&&a<mv { u[a]=u[a]+1; } if b>=0&&b<mv { u[b]=u[b]+1; } }
+        else if op==22||op==24 { if d>=0&&d<mv { u[d]=u[d]+1; } if a>=0&&a<mv { u[a]=u[a]+1; } if b>=0&&b<mv { u[b]=u[b]+1; } }
+        else if op==42 { if a>=0&&a<mv { u[a]=u[a]+1; } if b>=0&&b<mv { u[b]=u[b]+1; } if ex>=0&&ex<mv { u[ex]=u[ex]+1; } }
+    }
+}
+
+fn ir_pass_licm(ctx: int) -> int {
+    let ir=ctx[32]; let ln=ctx[33]; let mv=ctx[34]; if mv>4096||ln==0 { return 0; }
+    let wr=arena_alloc(32768); let pd=arena_alloc(32768); let dc=arena_alloc(32768);
+    let hf=arena_alloc(131072); let hs=arena_alloc(16384); let hh=arena_alloc(16384); let mut hc=0;
+    for i in 0..ln { hf[i]=0; }
+    for hdr in 0..ln {
+        if ir[hdr<<3]==28 {
+            let lid=ir[(hdr<<3)+1]; let mut lend=-1; let mut j=hdr+1;
+            while j<ln&&lend<0 { if ir[j<<3]==29&&ir[(j<<3)+1]==lid { lend=j; } j=j+1; }
+            let h1=hdr+1;
+            if lend>h1 {
+                for k in 0..mv { wr[k]=0; pd[k]=0; dc[k]=0; }
+                for p in 0..hdr { let po=p<<3; if ir_has_dst(ir[po])!=0&&ir[po+1]>=0&&ir[po+1]<mv { pd[ir[po+1]]=1; } }
+                for p in h1..lend { let po=p<<3; if ir_has_dst(ir[po])!=0&&ir[po+1]>=0&&ir[po+1]<mv { let d=ir[po+1]; wr[d]=1; dc[d]=dc[d]+1; } }
+                let mut hr=1;
+                while hr!=0&&hc<2040 {
+                    hr=0;
+                    for p in h1..lend {
+                        if hf[p]==0 {
+                            let po=p<<3; let op=ir[po]; let d=ir[po+1]; let a=ir[po+2]; let b=ir[po+3]; let ex=ir[po+4];
+                            let safe=(op==2||op==30||op==3||op==4||op==5||(op>=8&&op<=14)||(op>=31&&op<=37)||op==42||op==43);
+                            if safe!=0&&d>=0&&d<mv&&dc[d]==1&&pd[d]==0 {
+                                let mut inv=1;
+                                if op!=2&&op!=30&&a>=0&&a<mv&&wr[a]!=0 { inv=0; }
+                                if ((op>=3&&op<=12)||op==42)&&b>=0&&b<mv&&wr[b]!=0 { inv=0; }
+                                if op==42&&ex>=0&&ex<mv&&wr[ex]!=0 { inv=0; }
+                                if inv!=0 { hf[p]=1; hs[hc]=p; hh[hc]=hdr; hc=hc+1; wr[d]=0; hr=1; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if hc>0 {
+        let nir=arena_alloc(1048576); let mut on=0;
+        for i in 0..ln {
+            if ir[i<<3]==28 { for h in 0..hc { if hh[h]==i { let so=hs[h]<<3; let doff=on<<3; for w in 0..8 { nir[doff+w]=ir[so+w]; } on=on+1; } } }
+            if hf[i]==0 { let so=i<<3; let doff=on<<3; for w in 0..8 { nir[doff+w]=ir[so+w]; } on=on+1; }
+        }
+        ctx[32]=nir; ctx[33]=on; ctx[41]=ctx[41]+hc;
+    }
+    return hc;
+}
+
+fn ir_pass_fuse(ctx: int) -> int {
+    let ir=ctx[32]; let ln=ctx[33]; let mv=ctx[34]; if mv>4096||ln<2 { return 0; }
+    let u=arena_alloc(32768); ir_uses(ir,ln,u,mv); let mut ch=0; let lim=ln-1;
+    for i in 0..lim {
+        let o1=i<<3; let o2=(i+1)<<3; let op1=ir[o1]; let op2=ir[o2]; let d1=ir[o1+1];
+        if (op1==15||op1==38)&&(op2==18||op2==19)&&ir[o2+2]==d1&&d1>=0&&d1<mv&&u[d1]==1 {
+            let mut cc=ir[o1+4]; if op2==18 { cc=ir_inv_cc(cc); }
+            let sa=ir[o1+2]; let sb=ir[o1+3];
+            if op1==15 { ir[o2]=20; } else { ir[o2]=39; }
+            ir[o2+2]=sa; ir[o2+3]=sb; ir[o2+4]=cc; ir[o1]=0; ch=ch+1;
+        } else if op1==5&&op2==3&&d1>=0&&d1<mv&&u[d1]==1 {
+            let ma=ir[o1+2]; let mb=ir[o1+3]; let a2=ir[o2+2]; let b2=ir[o2+3];
+            if a2==d1 { ir[o2]=42; ir[o2+2]=ma; ir[o2+3]=mb; ir[o2+4]=b2; ir[o1]=0; ch=ch+1; }
+            else if b2==d1 { ir[o2]=42; ir[o2+2]=ma; ir[o2+3]=mb; ir[o2+4]=a2; ir[o1]=0; ch=ch+1; }
+        }
+    }
+    ctx[41]=ctx[41]+ch; return ch;
+}
+
+fn ir_pass_dce(ctx: int) -> int {
+    let ir=ctx[32]; let ln=ctx[33]; let mv=ctx[34]; if mv>4096 { return 0; }
+    let u=arena_alloc(32768); let mut tot=0; let mut rnd=0; let mut ch=1;
+    while ch!=0&&rnd<6 {
+        ch=0; ir_uses(ir,ln,u,mv);
+        for i in 0..ln { let o=i<<3; if ir_is_pure(ir[o])!=0&&ir[o+1]>=0&&ir[o+1]<mv&&u[ir[o+1]]==0 { ir[o]=0; ch=ch+1; tot=tot+1; } }
+        rnd=rnd+1;
+    }
+    ctx[41]=ctx[41]+tot; return tot;
+}
+
+fn ir_pass_peep(ctx: int) {
+    let ir=ctx[32]; let ln=ctx[33]; if ln==0 { return; } let lim=ln-1;
+    for i in 0..lim { let o=i<<3; if ir[o]==17&&ir[(i+1)<<3]==16&&ir[o+1]==ir[((i+1)<<3)+1] { ir[o]=0; } }
+    let mut dead=0;
+    for i in 0..ln { let o=i<<3; let op=ir[o]; if op==16||op==28||op==29 { dead=0; } else if dead!=0 { ir[o]=0; } else if op==17||op==27 { dead=1; } }
+    let mut w=0;
+    for r in 0..ln { let ro=r<<3; if ir[ro]!=0 { if w!=r { let wo=w<<3; for k in 0..8 { ir[wo+k]=ir[ro+k]; } } w=w+1; } }
+    ctx[33]=w;
+}
+
+fn ir_touch(st: int, en: int, lw: int, v: int, pos: int, mv: int, wt: int) {
+    if v<0||v>=mv { return; } if st[v]<0 { st[v]=pos; } if pos>en[v] { en[v]=pos; } lw[v]=lw[v]+wt;
+}
+
+fn ir_pass_regalloc(ctx: int) {
+    let ir=ctx[32]; let ln=ctx[33]; let mv=ctx[34]; let mr=ctx[38]; if mv>4096 { return; }
+    let rmap=ctx[36]; let smap=ctx[37];
+    let st=arena_alloc(32768); let en=arena_alloc(32768); let lw=arena_alloc(32768); let ord=arena_alloc(32768);
+    for v in 0..mv { st[v]=-1; en[v]=-1; lw[v]=0; rmap[v]=-1; smap[v]=-1; ord[v]=v; }
+    let mut dep=0; let lstk=arena_alloc(512);
+    for i in 0..ln {
+        let o=i<<3; let op=ir[o]; if op==28&&dep<60 { lstk[dep]=i; dep=dep+1; }
+        let wt=dep*8+1; let d=ir[o+1]; let a=ir[o+2]; let b=ir[o+3]; let ex=ir[o+4];
+        if ir_has_dst(op)!=0 { ir_touch(st,en,lw,d,i,mv,wt); }
+        if op==1||op==13||op==14||op==18||op==19||op==25||op==27||op==41||(op>=31&&op<=39)||op==43 { ir_touch(st,en,lw,a,i,mv,wt); }
+        else if (op>=3&&op<=12)||op==15||op==20||op==21||op==23 { ir_touch(st,en,lw,a,i,mv,wt); ir_touch(st,en,lw,b,i,mv,wt); }
+        else if op==22||op==24 { ir_touch(st,en,lw,d,i,mv,wt); ir_touch(st,en,lw,a,i,mv,wt); ir_touch(st,en,lw,b,i,mv,wt); }
+        else if op==42 { ir_touch(st,en,lw,a,i,mv,wt); ir_touch(st,en,lw,b,i,mv,wt); ir_touch(st,en,lw,ex,i,mv,wt); }
+        if op==29&&dep>0 { dep=dep-1; let hs=lstk[dep]; for v in 0..mv { if st[v]>=0&&st[v]<=i&&en[v]>=hs&&en[v]<i { en[v]=i; } } }
+    }
+    let mut nl=0; for v in 0..mv { if st[v]>=0 { ord[nl]=v; nl=nl+1; } }
+    for i in 1..nl { let key=ord[i]; let ks=st[key]; let mut j=i-1; while j>=0&&st[ord[j]]>ks { ord[j+1]=ord[j]; j=j-1; } ord[j+1]=key; }
+    let busy=arena_alloc(512); for r in 0..mr { busy[r]=-1; } let mut sp=0;
+    for idx in 0..nl {
+        let v=ord[idx]; let cs=st[v]; let ce=en[v]; let mut fr=-1;
+        for r in 0..mr { let av=busy[r]; if av>=0&&en[av]<cs { busy[r]=-1; } if busy[r]<0&&fr<0 { fr=r; } }
+        if fr>=0 { busy[fr]=v; rmap[v]=fr; }
+        else {
+            let mut vic=-1; let mut bw=lw[v]; let mut be=ce;
+            for r in 0..mr { let av=busy[r]; if lw[av]<bw||(lw[av]==bw&&en[av]>be) { bw=lw[av]; be=en[av]; vic=r; } }
+            if vic>=0 { let sv=busy[vic]; rmap[sv]=-1; smap[sv]=sp; sp=sp+1; busy[vic]=v; rmap[v]=vic; }
+            else { rmap[v]=-1; smap[v]=sp; sp=sp+1; }
+        }
+    }
+    ctx[39]=sp;
+}
+
+fn ir_optimize_all(ctx: int) {
+    ir_pass_fold(ctx); ir_pass_cse(ctx); ir_pass_licm(ctx);
+    ir_pass_fold(ctx); ir_pass_cse(ctx); ir_pass_dce(ctx);
+    ir_pass_fuse(ctx); ir_pass_peep(ctx); ir_pass_regalloc(ctx);
+}

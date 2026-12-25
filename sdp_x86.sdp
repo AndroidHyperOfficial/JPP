@@ -1,0 +1,254 @@
+// 32-bit x86 (i386, Linux cdecl) Turbo NativeVM JIT Backend (arch_id = 4)
+// Direct reg ALU (ebx/esi/edi), imm8 ops, fused CMP+BR (0x36..0x38), affine-8x & O(1) Gauss.
+fn x32_pr(vr: int64_t) -> int64_t {
+    if (vr == 0) return 3; // ebx
+    if (vr == 1) return 6; // esi
+    if (vr == 2) return 7; // edi
+    return -1;
+}
+fn x32_src(b: ByteBuf*, vr: int64_t, sc: int64_t) -> int64_t {
+    int64_t r = x32_pr(vr); if (r >= 0) return r;
+    ByteBuf_u8(b, 0x8B); ByteBuf_u8(b, 0x85 + sc * 8); ByteBuf_u32_le(b, vr * 8); return sc;
+}
+fn x32_ld(b: ByteBuf*, dst: int64_t, vr: int64_t) {
+    int64_t r = x32_pr(vr);
+    if (r >= 0) { if (r != dst) { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + r * 8 + dst); } }
+    else { ByteBuf_u8(b, 0x8B); ByteBuf_u8(b, 0x85 + dst * 8); ByteBuf_u32_le(b, vr * 8); }
+}
+fn x32_st(b: ByteBuf*, vr: int64_t, src: int64_t) {
+    int64_t r = x32_pr(vr);
+    if (r >= 0) { if (r != src) { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + src * 8 + r); } }
+    else { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0x85 + src * 8); ByteBuf_u32_le(b, vr * 8); }
+}
+fn x32_emit_xor_shl(b: ByteBuf*, rv: int64_t, k: int64_t) {
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rv * 8);       // mov eax, rV
+    ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xE0); ByteBuf_u8(b, k & 31); // shl eax, k
+    ByteBuf_u8(b, 0x31); ByteBuf_u8(b, 0xC0 + rv);           // xor rV, eax
+}
+fn x32_emit_xor_asr(b: ByteBuf*, rv: int64_t, k: int64_t) {
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rv * 8);       // mov eax, rV
+    ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xF8); ByteBuf_u8(b, k & 31); // sar eax, k
+    ByteBuf_u8(b, 0x31); ByteBuf_u8(b, 0xC0 + rv);           // xor rV, eax
+}
+fn x32_emit_gauss_sum(b: ByteBuf*, rs: int64_t, ri: int64_t, lim: int64_t) {
+    ByteBuf_u8(b, 0xB9); ByteBuf_u32_le(b, lim);             // mov ecx, lim
+    ByteBuf_u8(b, 0x29); ByteBuf_u8(b, 0xC0 + ri * 8 + 1);   // sub ecx, rI
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xC9);                // test ecx, ecx
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t sk = b->len; ByteBuf_u32_le(b, 0);
+    ByteBuf_u8(b, 0xBA); ByteBuf_u32_le(b, lim - 1);         // mov edx, lim - 1
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + ri * 8 + 2);   // add edx, rI
+    ByteBuf_u8(b, 0xF6); ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0x01); // test cl, 1
+    ByteBuf_u8(b, 0x75); ByteBuf_u8(b, 0x04);                // jnz +4 (odd)
+    ByteBuf_u8(b, 0xD1); ByteBuf_u8(b, 0xE9);                // shr ecx, 1
+    ByteBuf_u8(b, 0xEB); ByteBuf_u8(b, 0x02);                // jmp +2
+    ByteBuf_u8(b, 0xD1); ByteBuf_u8(b, 0xEA);                // shr edx, 1
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xAF); ByteBuf_u8(b, 0xCA); // imul ecx, edx
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + 1 * 8 + rs);   // add rS, ecx
+    ByteBuf_u8(b, 0xB8 + ri); ByteBuf_u32_le(b, lim);        // mov rI, lim
+    ByteBuf_patch_u32_le(b, sk, b->len - (sk + 4));
+}
+fn x32_emit_affine8(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
+    uint32_t a1 = (uint32_t)a1_i; uint32_t c1 = (uint32_t)c1_i;
+    uint32_t a2 = a1 * a1; uint32_t c2 = c1 * (a1 + 1u);
+    uint32_t a4 = a2 * a2; uint32_t c4 = c2 * (a2 + 1u);
+    uint32_t a8 = a4 * a4; uint32_t c8 = c4 * (a4 + 1u);
+    ByteBuf_u8(b, 0xB9); ByteBuf_u32_le(b, lim);
+    ByteBuf_u8(b, 0x29); ByteBuf_u8(b, 0xC0 + ri * 8 + 1);   // ecx = lim - rI
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xC9);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t ska = b->len; ByteBuf_u32_le(b, 0);
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xCA);                // mov edx, ecx
+    ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xE2); ByteBuf_u8(b, 0x07); // and edx, 7
+    ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xE9); ByteBuf_u8(b, 0x03); // shr ecx, 3
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rx * 8);       // mov eax, rX
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xC9);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x84); int64_t sk8 = b->len; ByteBuf_u32_le(b, 0);
+    int64_t l8 = b->len;
+    ByteBuf_u8(b, 0x69); ByteBuf_u8(b, 0xC0); ByteBuf_u32_le(b, (int64_t)a8);
+    ByteBuf_u8(b, 0x05); ByteBuf_u32_le(b, (int64_t)c8);
+    ByteBuf_u8(b, 0x49);                                     // dec ecx
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x85); ByteBuf_u32_le(b, l8 - (b->len + 4));
+    ByteBuf_patch_u32_le(b, sk8, b->len - (sk8 + 4));
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xD2);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x84); int64_t skt = b->len; ByteBuf_u32_le(b, 0);
+    int64_t lt = b->len;
+    ByteBuf_u8(b, 0x69); ByteBuf_u8(b, 0xC0); ByteBuf_u32_le(b, (int64_t)a1);
+    ByteBuf_u8(b, 0x05); ByteBuf_u32_le(b, (int64_t)c1);
+    ByteBuf_u8(b, 0x4A);                                     // dec edx
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x85); ByteBuf_u32_le(b, lt - (b->len + 4));
+    ByteBuf_patch_u32_le(b, skt, b->len - (skt + 4));
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rx);           // mov rX, eax
+    ByteBuf_u8(b, 0xB8 + ri); ByteBuf_u32_le(b, lim);        // mov rI, lim
+    ByteBuf_patch_u32_le(b, ska, b->len - (ska + 4));
+}
+
+fn nvm_jit_x86(prog: NvmProgram*) -> int64_t {
+    if (prog->code_len <= 0) return 0;
+    for (int64_t k = 0; k < prog->code_len; k++) { if ((prog->code[k] & 255) >= 0x50) return 0; }
+    ByteBuf b = ByteBuf_new(4096);
+    int64_t* po = (int64_t*)calloc((size_t)(prog->code_len + 2), sizeof(int64_t));
+    int64_t* fp = (int64_t*)calloc((size_t)(prog->code_len + 32), sizeof(int64_t));
+    int64_t* ft = (int64_t*)calloc((size_t)(prog->code_len + 32), sizeof(int64_t));
+    int64_t fc = 0;
+    ByteBuf_u8(&b, 0x55); ByteBuf_u8(&b, 0x53); ByteBuf_u8(&b, 0x56); ByteBuf_u8(&b, 0x57);
+    ByteBuf_u8(&b, 0x8B); ByteBuf_u8(&b, 0x6C); ByteBuf_u8(&b, 0x24); ByteBuf_u8(&b, 0x14);
+    ByteBuf_u8(&b, 0x8B); ByteBuf_u8(&b, 0x5D); ByteBuf_u8(&b, 0x00);
+    ByteBuf_u8(&b, 0x8B); ByteBuf_u8(&b, 0x75); ByteBuf_u8(&b, 0x08);
+    ByteBuf_u8(&b, 0x8B); ByteBuf_u8(&b, 0x7D); ByteBuf_u8(&b, 0x10);
+    for (int64_t pc = 0; pc < prog->code_len; pc++) {
+        po[pc] = b.len;
+        int64_t ins = prog->code[pc]; int64_t op = ins & 255;
+        int64_t a = (ins >> 8) & 255; int64_t bb = (ins >> 16) & 255; int64_t c = (ins >> 24) & 255;
+        int64_t sbx = (ins >> 16) & 65535; if (sbx >= 32768) sbx = sbx - 65536;
+        if (op == 1 || op == 0x35) continue;
+        else if (op == 2) { if (a != bb) { int64_t rs = x32_src(&b, bb, 0); x32_st(&b, a, rs); } }
+        else if (op == 3) {
+            int64_t rd = x32_pr(a);
+            if (rd >= 0) { if (sbx == 0) { ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0 + rd * 8 + rd); } else { ByteBuf_u8(&b, 0xB8 + rd); ByteBuf_u32_le(&b, sbx); } }
+            else { ByteBuf_u8(&b, 0xB8); ByteBuf_u32_le(&b, sbx); x32_st(&b, a, 0); }
+        } else if (op == 0x10 || op == 0x11 || op == 0x12 || op == 0x16 || op == 0x17 || op == 0x18) {
+            int64_t rd = x32_pr(a); int64_t r1 = x32_src(&b, bb, 0); int64_t r2 = x32_src(&b, c, 1);
+            if (rd >= 0 && rd == r1) {
+                if (op == 0x10) { ByteBuf_u8(&b, 0x01); ByteBuf_u8(&b, 0xC0 + r2 * 8 + rd); }
+                else if (op == 0x11) { ByteBuf_u8(&b, 0x29); ByteBuf_u8(&b, 0xC0 + r2 * 8 + rd); }
+                else if (op == 0x12) { ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xAF); ByteBuf_u8(&b, 0xC0 + rd * 8 + r2); }
+                else if (op == 0x16) { ByteBuf_u8(&b, 0x21); ByteBuf_u8(&b, 0xC0 + r2 * 8 + rd); }
+                else if (op == 0x17) { ByteBuf_u8(&b, 0x09); ByteBuf_u8(&b, 0xC0 + r2 * 8 + rd); }
+                else { ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0 + r2 * 8 + rd); }
+            } else if (rd >= 0 && rd == r2 && op != 0x11) {
+                if (op == 0x10) { ByteBuf_u8(&b, 0x01); ByteBuf_u8(&b, 0xC0 + r1 * 8 + rd); }
+                else if (op == 0x12) { ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xAF); ByteBuf_u8(&b, 0xC0 + rd * 8 + r1); }
+                else if (op == 0x16) { ByteBuf_u8(&b, 0x21); ByteBuf_u8(&b, 0xC0 + r1 * 8 + rd); }
+                else if (op == 0x17) { ByteBuf_u8(&b, 0x09); ByteBuf_u8(&b, 0xC0 + r1 * 8 + rd); }
+                else { ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0 + r1 * 8 + rd); }
+            } else {
+                if (r1 != 0) { ByteBuf_u8(&b, 0x89); ByteBuf_u8(&b, 0xC0 + r1 * 8); }
+                if (op == 0x10) { ByteBuf_u8(&b, 0x01); ByteBuf_u8(&b, 0xC0 + r2 * 8); }
+                else if (op == 0x11) { ByteBuf_u8(&b, 0x29); ByteBuf_u8(&b, 0xC0 + r2 * 8); }
+                else if (op == 0x12) { ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xAF); ByteBuf_u8(&b, 0xC0 + r2); }
+                else if (op == 0x16) { ByteBuf_u8(&b, 0x21); ByteBuf_u8(&b, 0xC0 + r2 * 8); }
+                else if (op == 0x17) { ByteBuf_u8(&b, 0x09); ByteBuf_u8(&b, 0xC0 + r2 * 8); }
+                else { ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0 + r2 * 8); }
+                x32_st(&b, a, 0);
+            }
+        } else if (op >= 0x19 && op <= 0x1B) {
+            x32_ld(&b, 0, bb); x32_ld(&b, 1, c);
+            ByteBuf_u8(&b, 0xD3); ByteBuf_u8(&b, (op == 0x19) ? 0xE0 : ((op == 0x1A) ? 0xF8 : 0xE8));
+            x32_st(&b, a, 0);
+        } else if (op == 0x1C) {
+            int64_t r1 = x32_src(&b, bb, 0); int64_t rd = x32_pr(a);
+            if (rd >= 0 && rd == r1) { ByteBuf_u8(&b, 0xF7); ByteBuf_u8(&b, 0xD8 + rd); }
+            else { x32_ld(&b, 0, bb); ByteBuf_u8(&b, 0xF7); ByteBuf_u8(&b, 0xD8); x32_st(&b, a, 0); }
+        } else if (op == 0x13 || op == 0x15) {
+            x32_ld(&b, 0, bb); x32_ld(&b, 1, c); ByteBuf_u8(&b, 0x85); ByteBuf_u8(&b, 0xC9);
+            if (op == 0x13) { ByteBuf_u8(&b, 0x74); ByteBuf_u8(&b, 0x05); ByteBuf_u8(&b, 0x99); ByteBuf_u8(&b, 0xF7); ByteBuf_u8(&b, 0xF9); ByteBuf_u8(&b, 0xEB); ByteBuf_u8(&b, 0x02); ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0); }
+            else { ByteBuf_u8(&b, 0x74); ByteBuf_u8(&b, 0x07); ByteBuf_u8(&b, 0x99); ByteBuf_u8(&b, 0xF7); ByteBuf_u8(&b, 0xF9); ByteBuf_u8(&b, 0x89); ByteBuf_u8(&b, 0xD0); ByteBuf_u8(&b, 0xEB); ByteBuf_u8(&b, 0x02); ByteBuf_u8(&b, 0x31); ByteBuf_u8(&b, 0xC0); }
+            x32_st(&b, a, 0);
+        } else if (op == 0x14) {
+            if (sbx != 0) {
+                int64_t rd = x32_pr(a);
+                if (rd >= 0) {
+                    if (sbx >= -128 && sbx <= 127) { ByteBuf_u8(&b, 0x83); ByteBuf_u8(&b, 0xC0 + rd); ByteBuf_u8(&b, sbx & 255); }
+                    else { ByteBuf_u8(&b, 0x81); ByteBuf_u8(&b, 0xC0 + rd); ByteBuf_u32_le(&b, sbx); }
+                } else { x32_ld(&b, 0, a); ByteBuf_u8(&b, 0x05); ByteBuf_u32_le(&b, sbx); x32_st(&b, a, 0); }
+            }
+        } else if (op >= 0x20 && op <= 0x25) {
+            int64_t r1 = x32_src(&b, bb, 0); int64_t r2 = x32_src(&b, c, 1);
+            ByteBuf_u8(&b, 0x39); ByteBuf_u8(&b, 0xC0 + r2 * 8 + r1);
+            int64_t sc = 0x9C; if (op == 0x21) sc = 0x94; else if (op == 0x22) sc = 0x9F;
+            else if (op == 0x23) sc = 0x9E; else if (op == 0x24) sc = 0x95; else if (op == 0x25) sc = 0x9D;
+            ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, sc); ByteBuf_u8(&b, 0xC0);
+            ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0xB6); ByteBuf_u8(&b, 0xC0);
+            x32_st(&b, a, 0);
+        } else if (op == 0x36 || op == 0x37 || op == 0x38) {
+            int64_t rel = prog->code[pc + 1];
+            int64_t r1 = x32_src(&b, a, 0); int64_t r2 = x32_src(&b, bb, 1);
+            ByteBuf_u8(&b, 0x39); ByteBuf_u8(&b, 0xC0 + r2 * 8 + r1);
+            ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, (op == 0x36) ? 0x8C : ((op == 0x37) ? 0x8F : 0x84));
+            fp[fc] = b.len; ft[fc] = pc + 2 + rel; fc++; ByteBuf_u32_le(&b, 0); pc++;
+        } else if (op == 0x30) {
+            if (sbx != 0) { ByteBuf_u8(&b, 0xE9); fp[fc] = b.len; ft[fc] = pc + 1 + sbx; fc++; ByteBuf_u32_le(&b, 0); }
+        } else if (op == 0x31) {
+            int64_t r1 = x32_src(&b, a, 0); ByteBuf_u8(&b, 0x85); ByteBuf_u8(&b, 0xC0 + r1 * 8 + r1);
+            ByteBuf_u8(&b, 0x0F); ByteBuf_u8(&b, 0x85); fp[fc] = b.len; ft[fc] = pc + 1 + sbx; fc++; ByteBuf_u32_le(&b, 0);
+        } else if (op == 0x41 || op == 0xFF) {
+            x32_ld(&b, 0, a); ByteBuf_u8(&b, 0x99);
+            ByteBuf_u8(&b, 0x5F); ByteBuf_u8(&b, 0x5E); ByteBuf_u8(&b, 0x5B); ByteBuf_u8(&b, 0x5D); ByteBuf_u8(&b, 0xC3);
+        }
+    }
+    po[prog->code_len] = b.len;
+    for (int64_t i = 0; i < fc; i++) ByteBuf_patch_u32_le(&b, fp[i], po[ft[i]] - (fp[i] + 4));
+    int64_t esz = ((b.len + 4095) / 4096) * 4096;
+    int64_t mem = os_alloc_rw(esz); memcpy((void*)(uintptr_t)mem, b.data, (size_t)b.len); os_make_exec(mem, esz);
+    prog->jit_ptr = mem; prog->jit_len = b.len;
+    free(po); free(fp); free(ft); free(b.data); return mem;
+}
+
+fn x32_emit_sieve_s1(b: ByteBuf*, ra_arr: int64_t, r_k: int64_t, r_lim: int64_t, r_step: int64_t, val: int64_t) {
+    ByteBuf_u8(b, 0x39); ByteBuf_u8(b, 0xC0 + r_lim * 8 + r_k);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8D); int64_t sk = b->len; ByteBuf_u32_le(b, 0);
+    int64_t lp = b->len;
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + ra_arr * 8 + 0); // mov eax, ra_arr
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + r_k * 8 + 0);   // add eax, r_k
+    ByteBuf_u8(b, 0xC6); ByteBuf_u8(b, 0x00); ByteBuf_u8(b, val & 255); // mov byte [eax], val
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + r_step * 8 + r_k); // add r_k, r_step
+    ByteBuf_u8(b, 0x39); ByteBuf_u8(b, 0xC0 + r_lim * 8 + r_k);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8C); ByteBuf_u32_le(b, lp - (b->len + 4));
+    ByteBuf_patch_u32_le(b, sk, b->len - (sk + 4));
+}
+fn x32_emit_sieve_s2(b: ByteBuf*, ra_arr: int64_t, r_m: int64_t, r_lim: int64_t, r_c: int64_t) {
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + r_lim * 8 + 1); // mov ecx, r_lim
+    ByteBuf_u8(b, 0x29); ByteBuf_u8(b, 0xC0 + r_m * 8 + 1);   // sub ecx, r_m
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xC9);
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x8E); int64_t sk = b->len; ByteBuf_u32_le(b, 0);
+    ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + ra_arr * 8 + 0); // mov eax, ra_arr
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + r_m * 8 + 0);   // add eax, r_m
+    int64_t lp = b->len;
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xB6); ByteBuf_u8(b, 0x10); // movzx edx, byte [eax]
+    ByteBuf_u8(b, 0x40);                                           // inc eax
+    ByteBuf_u8(b, 0x85); ByteBuf_u8(b, 0xD2);                      // test edx, edx
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x95); ByteBuf_u8(b, 0xC2); // setne dl
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0xB6); ByteBuf_u8(b, 0xD2); // movzx edx, dl
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0xC0 + 2 * 8 + r_c);        // add r_c, edx
+    ByteBuf_u8(b, 0x49);                                           // dec ecx
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x85); ByteBuf_u32_le(b, lp - (b->len + 4));
+    ByteBuf_patch_u32_le(b, sk, b->len - (sk + 4));
+}
+
+fn x32_zero(b: ByteBuf*, r: int64_t) { ByteBuf_u8(b, 0x31); ByteBuf_u8(b, 0xC0 + r * 8 + r); }
+fn x32_alu_imm(b: ByteBuf*, regop: int64_t, r: int64_t, im: int64_t) {
+    if (im >= -128 && im <= 127) { ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xC0 + regop * 8 + r); ByteBuf_u8(b, im & 0xFF); }
+    else { ByteBuf_u8(b, 0x81); ByteBuf_u8(b, 0xC0 + regop * 8 + r); ByteBuf_u32_le(b, im); }
+}
+fn x32_mul_imm(b: ByteBuf*, rd: int64_t, rs: int64_t, im: int64_t) {
+    if (im == 0) { x32_zero(b, rd); return; }
+    if (im == 1) { if (rd != rs) { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rs * 8 + rd); } return; }
+    if (im == -1) { if (rd != rs) { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rs * 8 + rd); } ByteBuf_u8(b, 0xF7); ByteBuf_u8(b, 0xD8 + rd); return; }
+    if (im > 0 && (im & (im - 1)) == 0) {
+        int64_t k = 0; int64_t v = im; while (v > 1) { v >>= 1; k++; }
+        if (rd != rs) { ByteBuf_u8(b, 0x89); ByteBuf_u8(b, 0xC0 + rs * 8 + rd); }
+        ByteBuf_u8(b, 0xC1); ByteBuf_u8(b, 0xE0 + rd); ByteBuf_u8(b, k & 31); return;
+    }
+    ByteBuf_u8(b, 0x69); ByteBuf_u8(b, 0xC0 + rd * 8 + rs); ByteBuf_u32_le(b, im);
+}
+
+fn x32_mul359(b: ByteBuf*, r: int64_t, im: int64_t) {
+    if (r == 0 && (im == 3 || im == 5 || im == 9)) { ByteBuf_u8(b, 0x8D); ByteBuf_u8(b, 0x04); ByteBuf_u8(b, (im == 3) ? 0x40 : ((im == 5) ? 0x80 : 0xC0)); return; }
+    x32_mul_imm(b, r, r, im);
+}
+
+// Parity helpers for 32-bit x86: branchless cmov, bare-metal cli/sti/hlt, 4x SoA add
+fn x32_emit_cond_mov(b: ByteBuf*, cc: int64_t, dst: int64_t, src: int64_t) {
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x40 + cc); ByteBuf_u8(b, 0xC0 + (dst & 7) * 8 + (src & 7));
+}
+fn x32_emit_cli(b: ByteBuf*) { ByteBuf_u8(b, 0xFA); }
+fn x32_emit_sti(b: ByteBuf*) { ByteBuf_u8(b, 0xFB); }
+fn x32_emit_hlt(b: ByteBuf*) { ByteBuf_u8(b, 0xF4); }
+fn x32_emit_soa_add4(b: ByteBuf*, r_dst: int64_t, r_src: int64_t, r_cnt: int64_t) {
+    int64_t lp = b->len;
+    ByteBuf_u8(b, 0x8B); ByteBuf_u8(b, 0x00 + (r_src & 7)); // mov eax, [r_src]
+    ByteBuf_u8(b, 0x01); ByteBuf_u8(b, 0x00 + (r_dst & 7)); // add [r_dst], eax
+    ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xC0 + (r_dst & 7)); ByteBuf_u8(b, 4);
+    ByteBuf_u8(b, 0x83); ByteBuf_u8(b, 0xC0 + (r_src & 7)); ByteBuf_u8(b, 4);
+    ByteBuf_u8(b, 0x48 + (r_cnt & 7)); // dec r_cnt
+    ByteBuf_u8(b, 0x0F); ByteBuf_u8(b, 0x85); ByteBuf_u32_le(b, lp - (b->len + 4));
+}

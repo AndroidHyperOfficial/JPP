@@ -1,0 +1,162 @@
+// SodiumPlus Systems & Game Engine Core (libs/sdp_sys_game.sdp)
+// Zero-pause frame arena, fixed-point 16.16 math, chunk streamer (load ahead / unload behind),
+// behind-player frustum culling, SoA physics, and software framebuffer rasterizer.
+
+static int64_t sg_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t sg_fp_mul(int64_t a, int64_t b) { return (int64_t)(((int64_t)a * (int64_t)b) >> 16); }
+static int64_t sg_fp_div(int64_t a, int64_t b) { if (b == 0) return 0; return (int64_t)(((int64_t)a << 16) / b); }
+
+// --- Frame Scratch Arena (0-cost per-frame wipe) ---
+static int64_t sg_frame_begin(Arena* a) { return Arena_save(a); }
+static void    sg_frame_end(Arena* a, int64_t mark) { Arena_restore(a, mark); }
+
+// --- Behind-Player Frustum / Dot-Product Culler (integer math, zero branches) ---
+static bool sg_in_frustum(int64_t px, int64_t pz, int64_t fx, int64_t fz, int64_t tx, int64_t tz, int64_t min_dot) {
+    int64_t dx = tx - px;
+    int64_t dz = tz - pz;
+    return (dx * fx + dz * fz) >= min_dot;
+}
+
+// --- Fixed-Slot Chunk Streaming Pool (O(1) spatial hash, zero malloc/free thrashing) ---
+struct SdpChunk {
+    cx: int64_t,
+    cz: int64_t,
+    state: int64_t,     // 0=free, 1=loaded
+    gen: int64_t,
+    data: uint8_t*,
+}
+
+struct SdpChunkPool {
+    slots: SdpChunk*,
+    max_chunks: int64_t,
+    chunk_bytes: int64_t,
+    active_cnt: int64_t,
+    loads_total: int64_t,
+    unloads_total: int64_t,
+    slab: uint8_t*,
+}
+
+static uint64_t sg_chunk_hash(int64_t cx, int64_t cz) {
+    uint64_t h = ((uint64_t)cx * 73856093ULL) ^ ((uint64_t)cz * 83492791ULL);
+    h ^= (h >> 17);
+    return h;
+}
+
+static SdpChunkPool* sg_pool_create(Arena* a, int64_t max_chunks, int64_t chunk_bytes) {
+    SdpChunkPool* p = (SdpChunkPool*)(uintptr_t)Arena_alloc(a, (int64_t)sizeof(SdpChunkPool));
+    memset(p, 0, sizeof(SdpChunkPool));
+    p->max_chunks = max_chunks;
+    p->chunk_bytes = chunk_bytes;
+    p->slots = (SdpChunk*)(uintptr_t)Arena_alloc(a, max_chunks * (int64_t)sizeof(SdpChunk));
+    memset(p->slots, 0, (size_t)(max_chunks * (int64_t)sizeof(SdpChunk)));
+    p->slab = (uint8_t*)(uintptr_t)Arena_alloc(a, max_chunks * chunk_bytes);
+    for (int64_t i = 0; i < max_chunks; i++) {
+        p->slots[i].data = p->slab + i * chunk_bytes;
+    }
+    return p;
+}
+
+static int64_t sg_pool_find(SdpChunkPool* p, int64_t cx, int64_t cz) {
+    int64_t n = p->max_chunks;
+    int64_t start = (int64_t)(sg_chunk_hash(cx, cz) % (uint64_t)n);
+    for (int64_t step = 0; step < n; step++) {
+        int64_t idx = (start + step) % n;
+        if (p->slots[idx].state == 1 && p->slots[idx].cx == cx && p->slots[idx].cz == cz) return idx;
+    }
+    return -1;
+}
+
+static int64_t sg_pool_alloc_slot(SdpChunkPool* p, int64_t cx, int64_t cz) {
+    int64_t n = p->max_chunks;
+    int64_t start = (int64_t)(sg_chunk_hash(cx, cz) % (uint64_t)n);
+    for (int64_t step = 0; step < n; step++) {
+        int64_t idx = (start + step) % n;
+        if (p->slots[idx].state == 0) return idx;
+    }
+    return -1;
+}
+
+// Streams chunks ahead of player (px, pz) facing (fx, fz) and unloads chunks behind/far outside
+static int64_t sg_pool_stream(SdpChunkPool* p, int64_t pcx, int64_t pcz, int64_t fx, int64_t fz,
+                              int64_t view_r, int64_t back_r, int64_t budget_per_frame) {
+    int64_t vr2 = view_r * view_r;
+    int64_t unload_r2 = (view_r + 1) * (view_r + 1);
+    int64_t back_r2 = back_r * back_r;
+
+    // 1. Unload chunks outside hysteresis radius OR behind player beyond back_r
+    for (int64_t i = 0; i < p->max_chunks; i++) {
+        if (p->slots[i].state != 1) continue;
+        int64_t dx = p->slots[i].cx - pcx;
+        int64_t dz = p->slots[i].cz - pcz;
+        int64_t d2 = dx * dx + dz * dz;
+        int64_t dot = dx * fx + dz * fz;
+        if (d2 > unload_r2 || (dot < 0 && d2 > back_r2)) {
+            p->slots[i].state = 0;
+            p->active_cnt--;
+            p->unloads_total++;
+        }
+    }
+
+    // 2. Load chunks inside view_r (prioritizing chunks in front of player up to per-frame budget)
+    int64_t loaded_now = 0;
+    for (int64_t pass = 0; pass < 2 && loaded_now < budget_per_frame; pass++) {
+        for (int64_t dz = -view_r; dz <= view_r && loaded_now < budget_per_frame; dz++) {
+            for (int64_t dx = -view_r; dx <= view_r && loaded_now < budget_per_frame; dx++) {
+                int64_t d2 = dx * dx + dz * dz;
+                if (d2 > vr2) continue;
+                int64_t dot = dx * fx + dz * fz;
+                if (pass == 0 && dot < 0) continue; // Pass 0: ahead of player first!
+                if (pass == 1 && dot < 0 && d2 > back_r2) continue; // Skip far-behind chunks
+                int64_t cx = pcx + dx;
+                int64_t cz = pcz + dz;
+                if (sg_pool_find(p, cx, cz) >= 0) continue;
+                int64_t slot = sg_pool_alloc_slot(p, cx, cz);
+                if (slot < 0) break;
+                p->slots[slot].cx = cx;
+                p->slots[slot].cz = cz;
+                p->slots[slot].state = 1;
+                p->slots[slot].gen++;
+                // Deterministic procedural chunk seed fill (1st word tag)
+                ((int64_t*)p->slots[slot].data)[0] = (cx * 31337) ^ (cz * 65537);
+                p->active_cnt++;
+                p->loads_total++;
+                loaded_now++;
+            }
+        }
+    }
+    return loaded_now;
+}
+
+// --- Software Framebuffer Rasterizer ---
+static void sg_fb_clear(uint32_t* px, int64_t w, int64_t h, uint32_t col) {
+    int64_t n = w * h;
+    for (int64_t i = 0; i < n; i++) px[i] = col;
+}
+
+static void sg_fb_rect(uint32_t* px, int64_t fw, int64_t fh, int64_t x, int64_t y, int64_t w, int64_t h, uint32_t col) {
+    int64_t x0 = x < 0 ? 0 : x; int64_t y0 = y < 0 ? 0 : y;
+    int64_t x1 = (x + w > fw) ? fw : (x + w); int64_t y1 = (y + h > fh) ? fh : (y + h);
+    for (int64_t j = y0; j < y1; j++) {
+        uint32_t* row = px + j * fw;
+        for (int64_t i = x0; i < x1; i++) row[i] = col;
+    }
+}
+
+static void sg_fb_line(uint32_t* px, int64_t fw, int64_t fh, int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t col) {
+    int64_t dx = x1 - x0; if (dx < 0) dx = -dx;
+    int64_t dy = y1 - y0; if (dy < 0) dy = -dy;
+    int64_t sx = (x0 < x1) ? 1 : -1; int64_t sy = (y0 < y1) ? 1 : -1;
+    int64_t err = dx - dy;
+    while (1) {
+        if (x0 >= 0 && x0 < fw && y0 >= 0 && y0 < fh) px[y0 * fw + x0] = col;
+        if (x0 == x1 && y0 == y1) break;
+        int64_t e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+}

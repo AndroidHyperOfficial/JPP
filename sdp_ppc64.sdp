@@ -1,0 +1,262 @@
+// 64-bit PowerPC (ppc64le ELFv2) Turbo NativeVM JIT + Loop Optimizer (arch_id = 5)
+// 12 promoted callee-saved GPRs (r15..r26), direct reg ALU, fused CMP+BR (0x36..0x38), CTR/bdnz.
+fn p64_pr(vr: int64_t) -> int64_t { if (vr >= 0 && vr < 12) return 15 + vr; return -1; }
+fn p64_mr(b: ByteBuf*, rd: int64_t, rs: int64_t) {
+    if (rd != rs) ByteBuf_u32_le(b, (int64_t)(0x7C000378u | ((uint32_t)rs << 21) | ((uint32_t)rd << 16) | ((uint32_t)rs << 11)));
+}
+fn p64_src(b: ByteBuf*, vr: int64_t, sc: int64_t) -> int64_t {
+    int64_t r = p64_pr(vr); if (r >= 0) return r;
+    ByteBuf_u32_le(b, (int64_t)(0xE80E0000u | ((uint32_t)sc << 21) | ((uint32_t)(vr * 8) & 0xFFFCu))); return sc;
+}
+fn p64_dst(vr: int64_t, sc: int64_t) -> int64_t { int64_t r = p64_pr(vr); if (r >= 0) return r; return sc; }
+fn p64_ld(b: ByteBuf*, dst: int64_t, vr: int64_t) {
+    int64_t r = p64_pr(vr); if (r >= 0) p64_mr(b, dst, r);
+    else ByteBuf_u32_le(b, (int64_t)(0xE80E0000u | ((uint32_t)dst << 21) | ((uint32_t)(vr * 8) & 0xFFFCu)));
+}
+fn p64_st(b: ByteBuf*, vr: int64_t, src: int64_t) {
+    int64_t r = p64_pr(vr); if (r >= 0) p64_mr(b, r, src);
+    else ByteBuf_u32_le(b, (int64_t)(0xF80E0000u | ((uint32_t)src << 21) | ((uint32_t)(vr * 8) & 0xFFFCu)));
+}
+fn p64_imm64(b: ByteBuf*, rd: int64_t, v: int64_t) {
+    if (v >= -32768 && v <= 32767) { ByteBuf_u32_le(b, (int64_t)(0x38000000u | ((uint32_t)rd << 21) | ((uint32_t)v & 0xFFFFu))); return; }
+    uint64_t u = (uint64_t)v; uint32_t hi = (uint32_t)(u >> 32); uint32_t lo = (uint32_t)(u & 0xFFFFFFFFu);
+    if (hi != 0) {
+        ByteBuf_u32_le(b, (int64_t)(0x3C000000u | ((uint32_t)rd << 21) | (hi >> 16)));
+        if ((hi & 0xFFFFu) != 0) ByteBuf_u32_le(b, (int64_t)(0x60000000u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16) | (hi & 0xFFFFu)));
+        ByteBuf_u32_le(b, (int64_t)(0x780007C6u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16)));
+        if ((lo >> 16) != 0) ByteBuf_u32_le(b, (int64_t)(0x64000000u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16) | (lo >> 16)));
+        if ((lo & 0xFFFFu) != 0) ByteBuf_u32_le(b, (int64_t)(0x60000000u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16) | (lo & 0xFFFFu)));
+    } else {
+        ByteBuf_u32_le(b, (int64_t)(0x3C000000u | ((uint32_t)rd << 21) | (lo >> 16)));
+        if ((lo & 0xFFFFu) != 0) ByteBuf_u32_le(b, (int64_t)(0x60000000u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16) | (lo & 0xFFFFu)));
+        ByteBuf_u32_le(b, (int64_t)(0x78000020u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16)));
+    }
+}
+fn p64_emit_gauss_sum(b: ByteBuf*, rs: int64_t, ri: int64_t, lim: int64_t) {
+    p64_imm64(b, 5, lim);
+    ByteBuf_u32_le(b, (int64_t)(0x7C000050u | (4u << 21) | ((uint32_t)ri << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t sk = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u); // ble skip
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | (5u << 21) | ((uint32_t)ri << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)0x38A5FFFFu); // addi r5, r5, -1
+    ByteBuf_u32_le(b, (int64_t)0x70800001u); // andi. r0, r4, 1
+    int64_t od = b->len; ByteBuf_u32_le(b, (int64_t)0x40820000u); // bne odd
+    ByteBuf_u32_le(b, (int64_t)0x7884F802u); // srdi r4, r4, 1
+    int64_t j1 = b->len; ByteBuf_u32_le(b, (int64_t)0x48000000u);
+    ByteBuf_patch_u32_le(b, od, (int64_t)(0x40820000u | ((uint32_t)(b->len - od) & 0xFFFCu)));
+    ByteBuf_u32_le(b, (int64_t)0x78A5F802u); // srdi r5, r5, 1
+    ByteBuf_patch_u32_le(b, j1, (int64_t)(0x48000000u | ((uint32_t)(b->len - j1) & 0x03FFFFFCu)));
+    ByteBuf_u32_le(b, (int64_t)0x7C8429D2u); // mulld r4, r4, r5
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rs << 21) | ((uint32_t)rs << 16) | (4u << 11)));
+    p64_imm64(b, ri, lim);
+    ByteBuf_patch_u32_le(b, sk, (int64_t)(0x40810000u | ((uint32_t)(b->len - sk) & 0xFFFCu)));
+}
+fn p64_emit_affine8(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1_i: int64_t, c1_i: int64_t) {
+    uint64_t a1 = (uint64_t)a1_i; uint64_t c1 = (uint64_t)c1_i;
+    uint64_t a2 = a1 * a1; uint64_t c2 = c1 * (a1 + 1ULL);
+    uint64_t a4 = a2 * a2; uint64_t c4 = c2 * (a2 + 1ULL);
+    uint64_t a8 = a4 * a4; uint64_t c8 = c4 * (a4 + 1ULL);
+    p64_imm64(b, 5, lim);
+    ByteBuf_u32_le(b, (int64_t)(0x7C000050u | (4u << 21) | ((uint32_t)ri << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t ska = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u);
+    ByteBuf_u32_le(b, (int64_t)0x70870007u); // andi. r7, r4, 7
+    ByteBuf_u32_le(b, (int64_t)0x7884E802u); // srdi r4, r4, 3
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t sk8 = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
+    ByteBuf_u32_le(b, (int64_t)0x7C8903A6u); // mtctr r4
+    p64_imm64(b, 5, (int64_t)a8); p64_imm64(b, 6, (int64_t)c8);
+    int64_t l8 = b->len;
+    ByteBuf_u32_le(b, (int64_t)(0x7C0001D2u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (6u << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(l8 - b->len) & 0xFFFCu)));
+    ByteBuf_patch_u32_le(b, sk8, (int64_t)(0x41820000u | ((uint32_t)(b->len - sk8) & 0xFFFCu)));
+    ByteBuf_u32_le(b, (int64_t)0x2C270000u);
+    int64_t skt = b->len; ByteBuf_u32_le(b, (int64_t)0x41820000u);
+    ByteBuf_u32_le(b, (int64_t)0x7CE903A6u); // mtctr r7
+    p64_imm64(b, 5, (int64_t)a1); p64_imm64(b, 6, (int64_t)c1);
+    int64_t lt = b->len;
+    ByteBuf_u32_le(b, (int64_t)(0x7C0001D2u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rx << 21) | ((uint32_t)rx << 16) | (6u << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(lt - b->len) & 0xFFFCu)));
+    ByteBuf_patch_u32_le(b, skt, (int64_t)(0x41820000u | ((uint32_t)(b->len - skt) & 0xFFFCu)));
+    p64_imm64(b, ri, lim);
+    ByteBuf_patch_u32_le(b, ska, (int64_t)(0x40810000u | ((uint32_t)(b->len - ska) & 0xFFFCu)));
+}
+
+fn nvm_jit_ppc64(prog: NvmProgram*) -> int64_t {
+    if (prog->code_len <= 0) return 0;
+    for (int64_t k = 0; k < prog->code_len; k++) { if ((prog->code[k] & 255) >= 0x50) return 0; }
+    ByteBuf b = ByteBuf_new(8192);
+    int64_t* po = (int64_t*)calloc((size_t)(prog->code_len + 2), sizeof(int64_t));
+    int64_t* fp = (int64_t*)calloc((size_t)(prog->code_len + 64), sizeof(int64_t));
+    int64_t* ft = (int64_t*)calloc((size_t)(prog->code_len + 64), sizeof(int64_t));
+    int64_t fc = 0;
+    // stdu r1,-144(r1); save r14..r26 @ 32..128(r1); mr r14,r3; load regs[0..11] -> r15..r26
+    ByteBuf_u32_le(&b, (int64_t)0xF821FF71u);
+    for (int64_t k = 0; k < 13; k++) ByteBuf_u32_le(&b, (int64_t)(0xF8010000u | ((uint32_t)(14 + k) << 21) | (uint32_t)(32 + k * 8)));
+    ByteBuf_u32_le(&b, (int64_t)0x7C6E1B78u);
+    for (int64_t k = 0; k < 12; k++) ByteBuf_u32_le(&b, (int64_t)(0xE80E0000u | ((uint32_t)(15 + k) << 21) | (uint32_t)(k * 8)));
+    for (int64_t pc = 0; pc < prog->code_len; pc++) {
+        po[pc] = b.len;
+        int64_t ins = prog->code[pc]; int64_t op = ins & 255;
+        int64_t a = (ins >> 8) & 255; int64_t bb = (ins >> 16) & 255; int64_t c = (ins >> 24) & 255;
+        int64_t sbx = (ins >> 16) & 65535; if (sbx >= 32768) sbx = sbx - 65536;
+        if (op == 1 || op == 0x35) continue;
+        else if (op == 2) { if (a != bb) { int64_t rs = p64_src(&b, bb, 4); p64_st(&b, a, rs); } }
+        else if (op == 3) { int64_t rd = p64_dst(a, 4); ByteBuf_u32_le(&b, (int64_t)(0x38000000u | ((uint32_t)rd << 21) | ((uint32_t)sbx & 0xFFFFu))); if (p64_pr(a) < 0) p64_st(&b, a, rd); }
+        else if (op == 0x10 || op == 0x11 || op == 0x12 || (op >= 0x16 && op <= 0x1B)) {
+            int64_t r1 = p64_src(&b, bb, 4); int64_t r2 = p64_src(&b, c, 5); int64_t rd = p64_dst(a, 4);
+            if (op == 0x10) ByteBuf_u32_le(&b, (int64_t)(0x7C000214u | ((uint32_t)rd << 21) | ((uint32_t)r1 << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x11) ByteBuf_u32_le(&b, (int64_t)(0x7C000050u | ((uint32_t)rd << 21) | ((uint32_t)r2 << 16) | ((uint32_t)r1 << 11)));
+            else if (op == 0x12) ByteBuf_u32_le(&b, (int64_t)(0x7C0001D2u | ((uint32_t)rd << 21) | ((uint32_t)r1 << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x16) ByteBuf_u32_le(&b, (int64_t)(0x7C000038u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x17) ByteBuf_u32_le(&b, (int64_t)(0x7C000378u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x18) ByteBuf_u32_le(&b, (int64_t)(0x7C000278u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x19) ByteBuf_u32_le(&b, (int64_t)(0x7C000036u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            else if (op == 0x1A) ByteBuf_u32_le(&b, (int64_t)(0x7C000634u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            else ByteBuf_u32_le(&b, (int64_t)(0x7C000436u | ((uint32_t)r1 << 21) | ((uint32_t)rd << 16) | ((uint32_t)r2 << 11)));
+            if (p64_pr(a) < 0) p64_st(&b, a, rd);
+        } else if (op == 0x1C) {
+            int64_t r1 = p64_src(&b, bb, 4); int64_t rd = p64_dst(a, 4);
+            ByteBuf_u32_le(&b, (int64_t)(0x7C0000D0u | ((uint32_t)rd << 21) | ((uint32_t)r1 << 16)));
+            if (p64_pr(a) < 0) p64_st(&b, a, rd);
+        } else if (op == 0x13 || op == 0x15) {
+            p64_ld(&b, 4, bb); p64_ld(&b, 5, c); ByteBuf_u32_le(&b, (int64_t)0x2C250000u);
+            if (op == 0x13) { ByteBuf_u32_le(&b, (int64_t)0x4182000Cu); ByteBuf_u32_le(&b, (int64_t)0x7C842BD2u); ByteBuf_u32_le(&b, (int64_t)0x48000008u); }
+            else { ByteBuf_u32_le(&b, (int64_t)0x41820014u); ByteBuf_u32_le(&b, (int64_t)0x7CC42BD2u); ByteBuf_u32_le(&b, (int64_t)0x7CC629D2u); ByteBuf_u32_le(&b, (int64_t)0x7C862050u); ByteBuf_u32_le(&b, (int64_t)0x48000008u); }
+            ByteBuf_u32_le(&b, (int64_t)0x38800000u); p64_st(&b, a, 4);
+        } else if (op == 0x14) {
+            if (sbx != 0) {
+                int64_t r1 = p64_src(&b, a, 4); int64_t rd = p64_dst(a, 4);
+                ByteBuf_u32_le(&b, (int64_t)(0x38000000u | ((uint32_t)rd << 21) | ((uint32_t)r1 << 16) | ((uint32_t)sbx & 0xFFFFu)));
+                if (p64_pr(a) < 0) p64_st(&b, a, rd);
+            }
+        } else if (op >= 0x20 && op <= 0x25) {
+            int64_t r1 = p64_src(&b, bb, 4); int64_t r2 = p64_src(&b, c, 5);
+            ByteBuf_u32_le(&b, (int64_t)(0x7C200000u | ((uint32_t)r1 << 16) | ((uint32_t)r2 << 11)));
+            ByteBuf_u32_le(&b, (int64_t)0x38800001u);
+            uint32_t bc = 0x41800008u;
+            if (op == 0x21) bc = 0x41820008u; else if (op == 0x22) bc = 0x41810008u;
+            else if (op == 0x23) bc = 0x40810008u; else if (op == 0x24) bc = 0x40820008u; else if (op == 0x25) bc = 0x40800008u;
+            ByteBuf_u32_le(&b, (int64_t)bc); ByteBuf_u32_le(&b, (int64_t)0x38800000u); p64_st(&b, a, 4);
+        } else if (op == 0x36 || op == 0x37 || op == 0x38) {
+            int64_t rel = prog->code[pc + 1];
+            int64_t r1 = p64_src(&b, a, 4); int64_t r2 = p64_src(&b, bb, 5);
+            ByteBuf_u32_le(&b, (int64_t)(0x7C200000u | ((uint32_t)r1 << 16) | ((uint32_t)r2 << 11)));
+            uint32_t bc = 0x41800000u; if (op == 0x37) bc = 0x41810000u; else if (op == 0x38) bc = 0x41820000u;
+            fp[fc] = b.len; ft[fc] = pc + 2 + rel; fc++; ByteBuf_u32_le(&b, (int64_t)bc); pc++;
+        } else if (op == 0x30) {
+            if (sbx != 0) { fp[fc] = b.len; ft[fc] = pc + 1 + sbx; fc++; ByteBuf_u32_le(&b, (int64_t)0x48000000u); }
+        } else if (op == 0x31) {
+            int64_t r1 = p64_src(&b, a, 4); ByteBuf_u32_le(&b, (int64_t)(0x2C200000u | ((uint32_t)r1 << 16)));
+            fp[fc] = b.len; ft[fc] = pc + 1 + sbx; fc++; ByteBuf_u32_le(&b, (int64_t)0x40820000u);
+        } else if (op == 0x41 || op == 0xFF) {
+            p64_ld(&b, 3, a);
+            for (int64_t k = 0; k < 13; k++) ByteBuf_u32_le(&b, (int64_t)(0xE8010000u | ((uint32_t)(14 + k) << 21) | (uint32_t)(32 + k * 8)));
+            ByteBuf_u32_le(&b, (int64_t)0x38210090u); ByteBuf_u32_le(&b, (int64_t)0x4E800020u);
+        }
+    }
+    po[prog->code_len] = b.len;
+    for (int64_t i = 0; i < fc; i++) {
+        int64_t p_off = fp[i]; int64_t rel = po[ft[i]] - p_off;
+        uint32_t orig = (uint32_t)ByteBuf_get_u32_le(&b, p_off);
+        if ((orig >> 26) == 18u) ByteBuf_patch_u32_le(&b, p_off, (int64_t)((orig & 0xFC000003u) | ((uint32_t)rel & 0x03FFFFFCu)));
+        else ByteBuf_patch_u32_le(&b, p_off, (int64_t)((orig & 0xFFFF0003u) | ((uint32_t)rel & 0xFFFCu)));
+    }
+    int64_t esz = ((b.len + 4095) / 4096) * 4096;
+    int64_t mem = os_alloc_rw(esz); memcpy((void*)(uintptr_t)mem, b.data, (size_t)b.len); os_make_exec(mem, esz);
+    prog->jit_ptr = mem; prog->jit_len = b.len;
+    free(po); free(fp); free(ft); free(b.data); return mem;
+}
+
+fn p64_emit_xor_shl(b: ByteBuf*, rv: int64_t, k: int64_t) {
+    uint32_t me = (uint32_t)(63 - k);
+    ByteBuf_u32_le(b, (int64_t)(0x78000004u | ((uint32_t)rv << 21) | (4u << 16) | (((uint32_t)k & 31u) << 11) | ((me & 31u) << 6) | (((me >> 5) & 1u) << 5) | (((uint32_t)k >> 5) << 1)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C000278u | ((uint32_t)rv << 21) | ((uint32_t)rv << 16) | (4u << 11)));
+}
+fn p64_emit_xor_asr(b: ByteBuf*, rv: int64_t, k: int64_t) {
+    ByteBuf_u32_le(b, (int64_t)(0x7C000674u | ((uint32_t)rv << 21) | (4u << 16) | (((uint32_t)k & 31u) << 11) | (((uint32_t)k >> 5) << 1)));
+    ByteBuf_u32_le(b, (int64_t)(0x7C000278u | ((uint32_t)rv << 21) | ((uint32_t)rv << 16) | (4u << 11)));
+}
+fn p64_rot_begin(b: ByteBuf*, ri: int64_t, lim: int64_t) -> int64_t {
+    p64_imm64(b, 5, lim);
+    ByteBuf_u32_le(b, (int64_t)(0x7C000050u | (4u << 21) | ((uint32_t)ri << 16) | (5u << 11)));
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u);
+    int64_t sk = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u);
+    ByteBuf_u32_le(b, (int64_t)0x7C8903A6u); // mtctr r4
+    return sk;
+}
+fn p64_rot_end(b: ByteBuf*, top: int64_t, sk: int64_t, ri: int64_t, lim: int64_t) {
+    ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(top - b->len) & 0xFFFCu))); // bdnz
+    p64_imm64(b, ri, lim);
+    ByteBuf_patch_u32_le(b, sk, (int64_t)(0x40810000u | ((uint32_t)(b->len - sk) & 0xFFFCu)));
+}
+
+fn p64_emit_sieve_s1(b: ByteBuf*, ra: int64_t, rk: int64_t, rlim: int64_t, rstep: int64_t, val: int64_t) {
+    p64_imm64(b, 6, val & 255);
+    ByteBuf_u32_le(b, (int64_t)(0x7C000000u | ((uint32_t)rk << 16) | ((uint32_t)rlim << 11))); // cmpd cr0, rk, rlim
+    int64_t sk = b->len; ByteBuf_u32_le(b, (int64_t)0x40800000u); // bge skip
+    int64_t lp = b->len;
+    ByteBuf_u32_le(b, (int64_t)(0x7C0001AEu | (6u << 21) | ((uint32_t)ra << 16) | ((uint32_t)rk << 11))); // stbx r6, ra, rk
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rk << 21) | ((uint32_t)rk << 16) | ((uint32_t)rstep << 11))); // add rk, rk, rstep
+    ByteBuf_u32_le(b, (int64_t)(0x7C000000u | ((uint32_t)rk << 16) | ((uint32_t)rlim << 11)));
+    ByteBuf_u32_le(b, (int64_t)(0x41800000u | ((uint32_t)(lp - b->len) & 0xFFFCu))); // blt lp
+    ByteBuf_patch_u32_le(b, sk, (int64_t)(0x40800000u | ((uint32_t)(b->len - sk) & 0xFFFCu)));
+}
+fn p64_emit_sieve_s2(b: ByteBuf*, ra: int64_t, rm: int64_t, rlim: int64_t, rc: int64_t) {
+    ByteBuf_u32_le(b, (int64_t)(0x7C000050u | (4u << 21) | ((uint32_t)rm << 16) | ((uint32_t)rlim << 11))); // sub r4, rlim, rm
+    ByteBuf_u32_le(b, (int64_t)0x2C240000u); // cmpdi r4, 0
+    int64_t sk = b->len; ByteBuf_u32_le(b, (int64_t)0x40810000u); // ble skip
+    ByteBuf_u32_le(b, (int64_t)0x7C8903A6u); // mtctr r4
+    int64_t lp = b->len;
+    ByteBuf_u32_le(b, (int64_t)(0x7C0000AEu | (5u << 21) | ((uint32_t)ra << 16) | ((uint32_t)rm << 11))); // lbzx r5, ra, rm
+    ByteBuf_u32_le(b, (int64_t)0x2C250000u); // cmpdi r5, 0
+    ByteBuf_u32_le(b, (int64_t)0x38800001u); // li r4, 1
+    ByteBuf_u32_le(b, (int64_t)0x40820008u); // bne +8
+    ByteBuf_u32_le(b, (int64_t)0x38800000u); // li r4, 0
+    ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rc << 21) | ((uint32_t)rc << 16) | (4u << 11))); // add rc, rc, r4
+    ByteBuf_u32_le(b, (int64_t)(0x38000001u | ((uint32_t)rm << 21) | ((uint32_t)rm << 16))); // addi rm, rm, 1
+    ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(lp - b->len) & 0xFFFCu))); // bdnz lp
+    ByteBuf_patch_u32_le(b, sk, (int64_t)(0x40810000u | ((uint32_t)(b->len - sk) & 0xFFFCu)));
+}
+
+fn p64_mul_imm(b: ByteBuf*, rd: int64_t, rs: int64_t, im: int64_t) {
+    if (im == 0) { ByteBuf_u32_le(b, (int64_t)(0x38000000u | ((uint32_t)rd << 21))); return; }
+    if (im == 1) { p64_mr(b, rd, rs); return; }
+    if (im == -1) { ByteBuf_u32_le(b, (int64_t)(0x7C0000D0u | ((uint32_t)rd << 21) | ((uint32_t)rs << 16))); return; }
+    if (im > 0 && (im & (im - 1)) == 0) {
+        int64_t k = 0; int64_t v = im; while (v > 1) { v >>= 1; k++; }
+        uint32_t me = (uint32_t)(63 - k);
+        ByteBuf_u32_le(b, (int64_t)(0x78000004u | ((uint32_t)rs << 21) | ((uint32_t)rd << 16) | (((uint32_t)k & 31u) << 11) | ((me & 31u) << 6) | (((me >> 5) & 1u) << 5) | (((uint32_t)k >> 5) << 1)));
+        return;
+    }
+    if (im >= -32768 && im <= 32767) { ByteBuf_u32_le(b, (int64_t)(0x1C000000u | ((uint32_t)rd << 21) | ((uint32_t)rs << 16) | ((uint32_t)im & 0xFFFFu))); return; }
+    p64_imm64(b, 5, im);
+    ByteBuf_u32_le(b, (int64_t)(0x7C0001D2u | ((uint32_t)rd << 21) | ((uint32_t)rs << 16) | (5u << 11)));
+}
+
+fn p64_mul359(b: ByteBuf*, rd: int64_t, rs: int64_t, im: int64_t) {
+    if (im == 3 || im == 5 || im == 9) {
+        uint32_t k = (im == 3) ? 1u : ((im == 5) ? 2u : 3u); uint32_t me = 63u - k;
+        ByteBuf_u32_le(b, (int64_t)(0x78000004u | ((uint32_t)rs << 21) | (4u << 16) | (k << 11) | ((me & 31u) << 6) | (((me >> 5) & 1u) << 5)));
+        ByteBuf_u32_le(b, (int64_t)(0x7C000214u | ((uint32_t)rd << 21) | ((uint32_t)rs << 16) | (4u << 11)));
+        return;
+    }
+    p64_mul_imm(b, rd, rs, im);
+}
+
+// Parity helpers for PPC64: bare-metal sync/eieio/nop + 4x SoA bdnz loop
+fn p64_emit_sync(b: ByteBuf*)  { ByteBuf_u32_le(b, 0x7C0004ACu); }
+fn p64_emit_eieio(b: ByteBuf*) { ByteBuf_u32_le(b, 0x7C0006ACu); }
+fn p64_emit_soa_add(b: ByteBuf*, rd: int64_t, rs: int64_t, rc: int64_t) {
+    ByteBuf_u32_le(b, (int64_t)(0x7C0903A6u | ((uint32_t)rc << 21))); // mtctr rc
+    int64_t lp = b->len;
+    ByteBuf_u32_le(b, (int64_t)(0xE8000000u | (4u << 21) | ((uint32_t)rd << 16))); // ld r4, 0(rd)
+    ByteBuf_u32_le(b, (int64_t)(0xE8000000u | (5u << 21) | ((uint32_t)rs << 16))); // ld r5, 0(rs)
+    ByteBuf_u32_le(b, 0x7C842A14u); // add r4, r4, r5
+    ByteBuf_u32_le(b, (int64_t)(0xF8000000u | (4u << 21) | ((uint32_t)rd << 16))); // std r4, 0(rd)
+    ByteBuf_u32_le(b, (int64_t)(0x38000008u | ((uint32_t)rd << 21) | ((uint32_t)rd << 16)));
+    ByteBuf_u32_le(b, (int64_t)(0x38000008u | ((uint32_t)rs << 21) | ((uint32_t)rs << 16)));
+    ByteBuf_u32_le(b, (int64_t)(0x42000000u | ((uint32_t)(lp - b->len) & 0xFFFCu)));
+}

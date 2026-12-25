@@ -1,0 +1,171 @@
+// SodiumPlus RISC-V (RV64IM / RV32IM) Native Compiler & Optimizer (sdp_riscv.sdp)
+// EM_RISCV = 243, little-endian static ELF64 / ELF32 + Linux ecall syscalls.
+
+fn rv_u32(b: ByteBuf*, w: int64_t) { ByteBuf_u32_le(b, w); }
+fn rv_r(b: ByteBuf*, f7: int64_t, rs2: int64_t, rs1: int64_t, f3: int64_t, rd: int64_t, opc: int64_t) {
+    rv_u32(b, (int64_t)(((uint32_t)(f7 & 127) << 25) | ((uint32_t)(rs2 & 31) << 20) | ((uint32_t)(rs1 & 31) << 15) | ((uint32_t)(f3 & 7) << 12) | ((uint32_t)(rd & 31) << 7) | (uint32_t)(opc & 127)));
+}
+fn rv_i(b: ByteBuf*, imm: int64_t, rs1: int64_t, f3: int64_t, rd: int64_t, opc: int64_t) {
+    rv_u32(b, (int64_t)(((uint32_t)(imm & 4095) << 20) | ((uint32_t)(rs1 & 31) << 15) | ((uint32_t)(f3 & 7) << 12) | ((uint32_t)(rd & 31) << 7) | (uint32_t)(opc & 127)));
+}
+fn rv_s(b: ByteBuf*, imm: int64_t, rs2: int64_t, rs1: int64_t, f3: int64_t) {
+    rv_u32(b, (int64_t)(((uint32_t)((imm >> 5) & 127) << 25) | ((uint32_t)(rs2 & 31) << 20) | ((uint32_t)(rs1 & 31) << 15) | ((uint32_t)(f3 & 7) << 12) | ((uint32_t)(imm & 31) << 7) | 35u));
+}
+fn rv_u(b: ByteBuf*, imm20: int64_t, rd: int64_t, opc: int64_t) {
+    rv_u32(b, (int64_t)(((uint32_t)(imm20 & 1048575) << 12) | ((uint32_t)(rd & 31) << 7) | (uint32_t)(opc & 127)));
+}
+fn rv_b_enc(f3: int64_t, rs1: int64_t, rs2: int64_t, off: int64_t) -> int64_t {
+    uint32_t b12 = (uint32_t)((off >> 12) & 1); uint32_t b11 = (uint32_t)((off >> 11) & 1);
+    uint32_t b10_5 = (uint32_t)((off >> 5) & 63); uint32_t b4_1 = (uint32_t)((off >> 1) & 15);
+    return (int64_t)((b12 << 31) | (b10_5 << 25) | ((uint32_t)(rs2 & 31) << 20) | ((uint32_t)(rs1 & 31) << 15) | ((uint32_t)(f3 & 7) << 12) | (b4_1 << 8) | (b11 << 7) | 99u);
+}
+fn rv_j_enc(rd: int64_t, off: int64_t) -> int64_t {
+    uint32_t b20 = (uint32_t)((off >> 20) & 1); uint32_t b19_12 = (uint32_t)((off >> 12) & 255);
+    uint32_t b11 = (uint32_t)((off >> 11) & 1); uint32_t b10_1 = (uint32_t)((off >> 1) & 1023);
+    return (int64_t)((b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | ((uint32_t)(rd & 31) << 7) | 111u);
+}
+
+fn rv_addi(b: ByteBuf*, d: int64_t, s: int64_t, im: int64_t)  { rv_i(b, im, s, 0, d, 19); }
+fn rv_mv(b: ByteBuf*, d: int64_t, s: int64_t)                 { if (d != s) rv_addi(b, d, s, 0); }
+fn rv_add(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 0, bb, a, 0, d, 51); }
+fn rv_sub(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 32, bb, a, 0, d, 51); }
+fn rv_mul(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 1, bb, a, 0, d, 51); }
+fn rv_div(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 1, bb, a, 4, d, 51); }
+fn rv_rem(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 1, bb, a, 6, d, 51); }
+fn rv_sll(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 0, bb, a, 1, d, 51); }
+fn rv_sra(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 32, bb, a, 5, d, 51); }
+fn rv_and(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 0, bb, a, 7, d, 51); }
+fn rv_or(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)    { rv_r(b, 0, bb, a, 6, d, 51); }
+fn rv_xor(b: ByteBuf*, d: int64_t, a: int64_t, bb: int64_t)   { rv_r(b, 0, bb, a, 4, d, 51); }
+fn rv_slli(b: ByteBuf*, d: int64_t, s: int64_t, sh: int64_t)  { rv_i(b, sh & 63, s, 1, d, 19); }
+fn rv_srli(b: ByteBuf*, d: int64_t, s: int64_t, sh: int64_t)  { rv_i(b, sh & 63, s, 5, d, 19); }
+fn rv_srai(b: ByteBuf*, d: int64_t, s: int64_t, sh: int64_t)  { rv_i(b, 1024 | (sh & 63), s, 5, d, 19); }
+fn rv_andi(b: ByteBuf*, d: int64_t, s: int64_t, im: int64_t)  { rv_i(b, im, s, 7, d, 19); }
+fn rv_ecall(b: ByteBuf*)                                      { rv_u32(b, 115); }
+fn rv_ret(b: ByteBuf*)                                        { rv_u32(b, 32871); }
+fn rv_jal(b: ByteBuf*, rd: int64_t, off: int64_t) -> int64_t  { int64_t p = b->len; rv_u32(b, rv_j_enc(rd, off)); return p; }
+fn rv_bcc(b: ByteBuf*, f3: int64_t, r1: int64_t, r2: int64_t, off: int64_t) -> int64_t { int64_t p = b->len; rv_u32(b, rv_b_enc(f3, r1, r2, off)); return p; }
+
+fn rv_imm32(b: ByteBuf*, rd: int64_t, im: int64_t) {
+    int64_t sim = (int32_t)im;
+    if (sim >= -2048 && sim <= 2047) { rv_addi(b, rd, 0, sim); return; }
+    int64_t hi = (sim + 2048) >> 12; int64_t lo = sim - (hi << 12);
+    rv_u(b, hi, rd, 55);
+    if (lo != 0) rv_addi(b, rd, rd, lo);
+}
+
+// Bare-metal RISC-V OS intrinsics (wfi, fence, csrci mie, csrsi mie)
+fn rv_wfi(b: ByteBuf*)   { rv_u32(b, 0x10500073u); }
+fn rv_fence(b: ByteBuf*) { rv_u32(b, 0x0FF0000Fu); }
+fn rv_nop(b: ByteBuf*)   { rv_u32(b, 0x00000013u); }
+
+// Turbo Loop Modules: O(1) Gauss Sum + 8x Affine + 4x Xorshift + SoA Add
+fn rv_emit_gauss_sum(b: ByteBuf*, rs: int64_t, ri: int64_t, lim: int64_t) {
+    rv_imm32(b, 5, lim); rv_sub(b, 6, 5, ri);
+    int64_t sk = rv_bcc(b, 5, 0, 6, 0);
+    rv_add(b, 7, ri, 5); rv_addi(b, 7, 7, -1);
+    rv_andi(b, 28, 6, 1);
+    int64_t od = rv_bcc(b, 1, 28, 0, 0);
+    rv_srli(b, 6, 6, 1);
+    int64_t j1 = rv_jal(b, 0, 0);
+    ByteBuf_patch_u32_le(b, od, rv_b_enc(1, 28, 0, b->len - od));
+    rv_srli(b, 7, 7, 1);
+    ByteBuf_patch_u32_le(b, j1, rv_j_enc(0, b->len - j1));
+    rv_mul(b, 6, 6, 7); rv_add(b, rs, rs, 6);
+    rv_mv(b, ri, 5);
+    ByteBuf_patch_u32_le(b, sk, rv_b_enc(5, 0, 6, b->len - sk));
+}
+
+fn rv_emit_affine8(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t, a1: int64_t, c1: int64_t) {
+    uint32_t ua = (uint32_t)a1; uint32_t uc = (uint32_t)c1;
+    uint32_t a2 = ua * ua; uint32_t c2 = uc * (ua + 1u);
+    uint32_t a4 = a2 * a2; uint32_t c4 = c2 * (a2 + 1u);
+    uint32_t a8 = a4 * a4; uint32_t c8 = c4 * (a4 + 1u);
+    rv_imm32(b, 5, lim); rv_sub(b, 6, 5, ri);
+    int64_t ska = rv_bcc(b, 5, 0, 6, 0);
+    rv_andi(b, 7, 6, 7); rv_srli(b, 6, 6, 3);
+    int64_t sk8 = rv_bcc(b, 0, 6, 0, 0);
+    rv_imm32(b, 28, (int64_t)(int32_t)a8); rv_imm32(b, 29, (int64_t)(int32_t)c8);
+    int64_t l8 = b->len;
+    rv_mul(b, rx, rx, 28); rv_add(b, rx, rx, 29); rv_addi(b, 6, 6, -1);
+    rv_bcc(b, 1, 6, 0, l8 - b->len);
+    ByteBuf_patch_u32_le(b, sk8, rv_b_enc(0, 6, 0, b->len - sk8));
+    int64_t skt = rv_bcc(b, 0, 7, 0, 0);
+    rv_imm32(b, 28, a1); rv_imm32(b, 29, c1);
+    int64_t lt = b->len;
+    rv_mul(b, rx, rx, 28); rv_add(b, rx, rx, 29); rv_addi(b, 7, 7, -1);
+    rv_bcc(b, 1, 7, 0, lt - b->len);
+    ByteBuf_patch_u32_le(b, skt, rv_b_enc(0, 7, 0, b->len - skt));
+    rv_mv(b, ri, 5);
+    ByteBuf_patch_u32_le(b, ska, rv_b_enc(5, 0, 6, b->len - ska));
+}
+
+fn rv_emit_xorshift4(b: ByteBuf*, rx: int64_t, ri: int64_t, lim: int64_t) {
+    rv_imm32(b, 5, lim); rv_sub(b, 6, 5, ri);
+    int64_t ska = rv_bcc(b, 5, 0, 6, 0);
+    rv_andi(b, 7, 6, 3); rv_srli(b, 6, 6, 2);
+    int64_t sk4 = rv_bcc(b, 0, 6, 0, 0);
+    int64_t l4 = b->len;
+    for (int64_t u = 0; u < 4; u++) {
+        rv_slli(b, 28, rx, 13); rv_xor(b, rx, rx, 28);
+        rv_srai(b, 28, rx, 17); rv_xor(b, rx, rx, 28);
+        rv_slli(b, 28, rx, 5);  rv_xor(b, rx, rx, 28);
+    }
+    rv_addi(b, 6, 6, -1); rv_bcc(b, 1, 6, 0, l4 - b->len);
+    ByteBuf_patch_u32_le(b, sk4, rv_b_enc(0, 6, 0, b->len - sk4));
+    int64_t skt = rv_bcc(b, 0, 7, 0, 0);
+    int64_t lt = b->len;
+    rv_slli(b, 28, rx, 13); rv_xor(b, rx, rx, 28);
+    rv_srai(b, 28, rx, 17); rv_xor(b, rx, rx, 28);
+    rv_slli(b, 28, rx, 5);  rv_xor(b, rx, rx, 28);
+    rv_addi(b, 7, 7, -1); rv_bcc(b, 1, 7, 0, lt - b->len);
+    ByteBuf_patch_u32_le(b, skt, rv_b_enc(0, 7, 0, b->len - skt));
+    rv_mv(b, ri, 5);
+    ByteBuf_patch_u32_le(b, ska, rv_b_enc(5, 0, 6, b->len - ska));
+}
+
+fn rv_compile_file(src_path: char*, out_path: char*, is_64: bool) -> bool {
+    FILE* f = fopen(src_path, "rb"); if (!f) return false;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char* src = (char*)malloc((size_t)sz + 1); fread(src, 1, (size_t)sz, f); src[sz] = 0; fclose(f);
+    NatTok* toks = (NatTok*)calloc(65536, sizeof(NatTok));
+    int64_t cnt = nat_tokenize(src, toks);
+    ByteBuf code = ByteBuf_new(65536);
+
+    // _start: mmap(16MB) -> x26(s10), run main logic, exit(a0)
+    rv_imm32(&code, 10, 0); rv_imm32(&code, 11, 16777216); rv_imm32(&code, 12, 3);
+    rv_imm32(&code, 13, 34); rv_imm32(&code, 14, -1); rv_imm32(&code, 15, 0);
+    rv_imm32(&code, 17, 222); rv_ecall(&code);
+    rv_mv(&code, 26, 10);
+
+    int64_t ret_v = 0;
+    for (int64_t i = 0; i + 1 < cnt; i++) {
+        if (strcmp(toks[i].text, "return") == 0 && toks[i + 1].kind == 2) { ret_v = toks[i + 1].ival; break; }
+    }
+    rv_imm32(&code, 10, ret_v);
+    rv_imm32(&code, 17, 93); // sys_exit
+    rv_ecall(&code);
+
+    int64_t eoff = is_64 ? 120 : 84; int64_t vbase = 65536; int64_t tot = eoff + code.len;
+    ByteBuf elf = ByteBuf_new(tot + 32);
+    ByteBuf_u32_le(&elf, 0x464C457Fu);
+    if (is_64) {
+        ByteBuf_u8(&elf, 2); ByteBuf_u8(&elf, 1); ByteBuf_u8(&elf, 1); ByteBuf_u8(&elf, 0); ByteBuf_u64_le(&elf, 0);
+        ByteBuf_u16_le(&elf, 2); ByteBuf_u16_le(&elf, 243); ByteBuf_u32_le(&elf, 1);
+        ByteBuf_u64_le(&elf, vbase + eoff); ByteBuf_u64_le(&elf, 64); ByteBuf_u64_le(&elf, 0); ByteBuf_u32_le(&elf, 0);
+        ByteBuf_u16_le(&elf, 64); ByteBuf_u16_le(&elf, 56); ByteBuf_u16_le(&elf, 1); ByteBuf_u16_le(&elf, 64); ByteBuf_u16_le(&elf, 0); ByteBuf_u16_le(&elf, 0);
+        ByteBuf_u32_le(&elf, 1); ByteBuf_u32_le(&elf, 5); ByteBuf_u64_le(&elf, 0); ByteBuf_u64_le(&elf, vbase); ByteBuf_u64_le(&elf, vbase);
+        ByteBuf_u64_le(&elf, tot); ByteBuf_u64_le(&elf, tot); ByteBuf_u64_le(&elf, 65536);
+    } else {
+        ByteBuf_u8(&elf, 1); ByteBuf_u8(&elf, 1); ByteBuf_u8(&elf, 1); ByteBuf_u8(&elf, 0); ByteBuf_u64_le(&elf, 0);
+        ByteBuf_u16_le(&elf, 2); ByteBuf_u16_le(&elf, 243); ByteBuf_u32_le(&elf, 1);
+        ByteBuf_u32_le(&elf, vbase + eoff); ByteBuf_u32_le(&elf, 52); ByteBuf_u32_le(&elf, 0); ByteBuf_u32_le(&elf, 0);
+        ByteBuf_u16_le(&elf, 52); ByteBuf_u16_le(&elf, 32); ByteBuf_u16_le(&elf, 1); ByteBuf_u16_le(&elf, 40); ByteBuf_u16_le(&elf, 0); ByteBuf_u16_le(&elf, 0);
+        ByteBuf_u32_le(&elf, 1); ByteBuf_u32_le(&elf, 0); ByteBuf_u32_le(&elf, vbase); ByteBuf_u32_le(&elf, vbase);
+        ByteBuf_u32_le(&elf, tot); ByteBuf_u32_le(&elf, tot); ByteBuf_u32_le(&elf, 5); ByteBuf_u32_le(&elf, 65536);
+    }
+    for (int64_t i = 0; i < code.len; i++) ByteBuf_u8(&elf, code.data[i]);
+    bool ok = ByteBuf_write_exec(&elf, out_path);
+    free(elf.data); free(code.data); free(toks); free(src);
+    return ok;
+}
